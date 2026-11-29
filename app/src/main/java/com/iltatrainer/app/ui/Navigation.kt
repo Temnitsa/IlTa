@@ -8,7 +8,14 @@ import com.iltatrainer.app.domain.SessionResult
 
 /** Lightweight in-memory navigation stack: no navigation-compose dependency needed. */
 sealed interface Screen {
+    /** Central hub with Grammar / Cards blocks. */
+    data object Home : Screen
+    /** Grammar topics (the previous home screen). */
     data object Topics : Screen
+    data object CardsHome : Screen
+    data object Dictionary : Screen
+    data class WordDetail(val wordId: String) : Screen
+    data class CardSession(val cardIds: List<String>) : Screen
     data class Section(val sectionId: String) : Screen
     data class RuleDetail(val ruleId: String) : Screen
 
@@ -20,7 +27,7 @@ sealed interface Screen {
     data object Settings : Screen
 }
 
-class AppNavigator(initial: Screen = Screen.Topics) {
+class AppNavigator(initial: Screen = Screen.Home) {
     var current by mutableStateOf(initial)
         private set
 

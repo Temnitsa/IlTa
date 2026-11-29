@@ -26,8 +26,8 @@ android {
         applicationId = "com.iltatrainer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 22
-        versionName = (project.findProperty("appVersionName") as String?) ?: "3.6.1"
+        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 23
+        versionName = (project.findProperty("appVersionName") as String?) ?: "3.7.0"
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
 
@@ -95,6 +95,14 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+
+    // Offline speech recognition: bundled Moonshine Tiny Streaming English model.
+    // The downloader/worker path is unused (the model ships in assets); exclude it so
+    // WorkManager does not add background services and boot/foreground permissions.
+    implementation("ai.moonshine:moonshine-voice:0.1.6") {
+        exclude(group = "androidx.work", module = "work-runtime")
+        exclude(group = "com.squareup.okhttp3", module = "okhttp")
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")

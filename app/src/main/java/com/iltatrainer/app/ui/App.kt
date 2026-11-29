@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -36,16 +36,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.iltatrainer.app.asr.MoonshineVoiceLauncher
 import com.iltatrainer.app.core.AppLanguage
 import com.iltatrainer.app.data.AppContainer
 import com.iltatrainer.app.data.ContentLoadResult
 import com.iltatrainer.app.data.UpdateManager
 import com.iltatrainer.app.data.UpdateState
+import com.iltatrainer.app.data.VocabularyCard
+import com.iltatrainer.app.data.VocabularyLoadResult
 import com.iltatrainer.app.domain.PracticeMode
 import com.iltatrainer.app.domain.SessionConfig
+import com.iltatrainer.app.domain.StatsCalculator
 import com.iltatrainer.app.domain.TOPIC_SESSION_SIZE
 import com.iltatrainer.app.ui.components.EmptyState
 import com.iltatrainer.app.ui.components.StatsBarIcon
+import com.iltatrainer.app.ui.screens.CardSessionScreen
+import com.iltatrainer.app.ui.screens.CardsHomeScreen
+import com.iltatrainer.app.ui.screens.DictionaryScreen
+import com.iltatrainer.app.ui.screens.HomeScreen
 import com.iltatrainer.app.ui.screens.PracticeScreen
 import com.iltatrainer.app.ui.screens.PrepositionTopicScreen
 import com.iltatrainer.app.ui.screens.ResultScreen
@@ -54,17 +62,24 @@ import com.iltatrainer.app.ui.screens.SectionScreen
 import com.iltatrainer.app.ui.screens.SettingsScreen
 import com.iltatrainer.app.ui.screens.StatsScreen
 import com.iltatrainer.app.ui.screens.TopicsScreen
+import com.iltatrainer.app.ui.screens.WordDetailScreen
 import com.iltatrainer.app.ui.theme.IlTaTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
+/** How many new cards a day the Cards section introduces on top of due reviews. */
+private const val NEW_CARDS_PER_DAY = 10
+
 @Composable
 fun IlTaApp(container: AppContainer) {
     val progress by container.progressStore.state.collectAsState()
     val contentState by produceState<ContentLoadResult?>(initialValue = null) {
         value = withContext(Dispatchers.IO) { container.contentRepository.load() }
+    }
+    val vocabularyState by produceState<VocabularyLoadResult?>(initialValue = null) {
+        value = withContext(Dispatchers.IO) { container.vocabularyRepository.load() }
     }
 
     // IlTa 3.0 is Russian-only: the language is pinned regardless of old saved configs.
@@ -75,10 +90,12 @@ fun IlTaApp(container: AppContainer) {
                 color = MaterialTheme.colorScheme.background,
             ) {
                 val content = contentState
+                val vocabulary = vocabularyState
                 when {
-                    content == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(strokeWidth = 2.dp)
-                    }
+                    content == null || vocabulary == null ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(strokeWidth = 2.dp)
+                        }
                     content.sections.isEmpty() || content.rules.isEmpty() || content.questions.isEmpty() ->
                         EmptyState(
                             title = "Контент не загрузился",
@@ -86,7 +103,7 @@ fun IlTaApp(container: AppContainer) {
                                 .ifBlank { "assets/data is empty" },
                             modifier = Modifier.padding(24.dp),
                         )
-                    else -> AppContent(container = container, content = content)
+                    else -> AppContent(container = container, content = content, vocabulary = vocabulary)
                 }
             }
         }
@@ -94,8 +111,13 @@ fun IlTaApp(container: AppContainer) {
 }
 
 @Composable
-private fun AppContent(container: AppContainer, content: ContentLoadResult) {
+private fun AppContent(
+    container: AppContainer,
+    content: ContentLoadResult,
+    vocabulary: VocabularyLoadResult,
+) {
     val progress by container.progressStore.state.collectAsState()
+    val vocabularyProgress by container.vocabularyStore.state.collectAsState()
     LaunchedEffect(content) {
         container.progressStore.contentInfo = com.iltatrainer.app.data.ContentInfo(
             sections = content.sections.size,
@@ -107,17 +129,23 @@ private fun AppContent(container: AppContainer, content: ContentLoadResult) {
     val screen = navigator.current
     val context = LocalContext.current
     val updateManager = remember { UpdateManager(context) }
+    val voiceLauncher = remember(context) { MoonshineVoiceLauncher(context) }
     val updateState by updateManager.state.collectAsState()
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         updateManager.check(force = false)
     }
 
-    val isTab = screen is Screen.Topics || screen is Screen.Stats || screen is Screen.Settings
+    val isTab = screen is Screen.Home || screen is Screen.Stats || screen is Screen.Settings
 
     val startPractice: (SessionConfig, String) -> Unit = { config, title ->
         navigator.push(Screen.Practice(config, title))
     }
+
+    val dueCards = container.vocabularyStore.dueCards(vocabulary.cards)
+    val newCards = container.vocabularyStore.newCards(vocabulary.cards, limit = NEW_CARDS_PER_DAY)
+    val sessionCardIds = (dueCards + newCards).map { it.id }
+    val grammarProgress = StatsCalculator.learningProgress(progress, content.rules, content.questions)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -137,6 +165,17 @@ private fun AppContent(container: AppContainer, content: ContentLoadResult) {
                 .padding(innerPadding),
         ) {
             when (screen) {
+                Screen.Home -> HomeScreen(
+                    grammarTopicCount = content.rules.size,
+                    grammarQuestionCount = content.questions.size,
+                    grammarProgress = grammarProgress,
+                    vocabulary = vocabulary,
+                    vocabularyStore = container.vocabularyStore,
+                    onOpenGrammar = { navigator.push(Screen.Topics) },
+                    onOpenCards = { navigator.push(Screen.CardsHome) },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
                 Screen.Topics -> TopicsScreen(
                     sections = content.sections,
                     rules = content.rules,
@@ -161,8 +200,65 @@ private fun AppContent(container: AppContainer, content: ContentLoadResult) {
                         )
                     },
                     onOpenSection = { sectionId -> navigator.push(Screen.Section(sectionId)) },
+                    onBack = { navigator.pop() },
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                Screen.CardsHome -> CardsHomeScreen(
+                    vocabulary = vocabulary,
+                    dueCount = dueCards.size,
+                    newCount = newCards.size,
+                    knownWords = container.vocabularyStore.knownWords(),
+                    reviewsToday = container.vocabularyStore.reviewedToday(),
+                    onBack = { navigator.pop() },
+                    onStartSession = {
+                        if (sessionCardIds.isNotEmpty()) {
+                            navigator.push(Screen.CardSession(sessionCardIds))
+                        }
+                    },
+                    onOpenDictionary = { navigator.push(Screen.Dictionary) },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                Screen.Dictionary -> DictionaryScreen(
+                    vocabulary = vocabulary,
+                    state = vocabularyProgress,
+                    onBack = { navigator.pop() },
+                    onOpenWord = { wordId -> navigator.push(Screen.WordDetail(wordId)) },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                is Screen.WordDetail -> {
+                    val word = vocabulary.wordsById[screen.wordId]
+                    if (word == null) {
+                        EmptyState(
+                            title = "Слово не найдено",
+                            message = "Вернитесь в словарь и выберите другое слово.",
+                            modifier = Modifier.padding(24.dp),
+                        )
+                    } else {
+                        WordDetailScreen(
+                            word = word,
+                            familiarity = container.vocabularyStore.familiarityFor(word.id),
+                            schedules = word.senses.map { sense ->
+                                container.vocabularyStore.scheduleFor(VocabularyCard(word, sense))
+                            },
+                            onBack = { navigator.pop() },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+
+                is Screen.CardSession -> {
+                    val cards = screen.cardIds.mapNotNull { vocabulary.cardsById[it] }
+                    CardSessionScreen(
+                        cards = cards,
+                        onReview = { review -> container.vocabularyStore.record(review) },
+                        onExit = { navigator.pop() },
+                        voiceLauncher = voiceLauncher,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 is Screen.Section -> {
                     val sectionId = screen.sectionId
@@ -288,7 +384,7 @@ private fun AppContent(container: AppContainer, content: ContentLoadResult) {
                         )
                     },
                     onExit = {
-                        if (!navigator.pop()) navigator.resetTo(Screen.Topics)
+                        if (!navigator.pop()) navigator.resetTo(Screen.Home)
                     },
                     onFinish = { result ->
                         navigator.replace(Screen.Result(result, screen.title))
@@ -306,7 +402,7 @@ private fun AppContent(container: AppContainer, content: ContentLoadResult) {
                         )
                     },
                     onDone = {
-                        if (!navigator.pop()) navigator.resetTo(Screen.Topics)
+                        if (!navigator.pop()) navigator.resetTo(Screen.Home)
                     },
                 )
             }
@@ -324,6 +420,8 @@ private fun AppBottomBar(
     onSelect: (Screen) -> Unit,
     hasUpdate: Boolean,
 ) {
+    val inGrammar = current is Screen.Topics || current is Screen.Section ||
+        current is Screen.RuleDetail || current is Screen.PrepositionTopic
     Column {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         NavigationBar(
@@ -331,10 +429,10 @@ private fun AppBottomBar(
             tonalElevation = 0.dp,
         ) {
             NavigationBarItem(
-                selected = current is Screen.Topics || current is Screen.Section || current is Screen.RuleDetail,
-                onClick = { onSelect(Screen.Topics) },
-                icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
-                label = { Text("Темы") },
+                selected = current is Screen.Home || inGrammar,
+                onClick = { onSelect(Screen.Home) },
+                icon = { Icon(Icons.Filled.Home, contentDescription = null) },
+                label = { Text("Главная") },
                 colors = navItemColors(),
             )
             NavigationBarItem(

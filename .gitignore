@@ -25,3 +25,6 @@ keystore/*.jks
 release-secrets.txt
 .content-v4-backup/
 __pycache__/
+
+# Vocabulary build cache (large downloads)
+tools/.vocab-cache/

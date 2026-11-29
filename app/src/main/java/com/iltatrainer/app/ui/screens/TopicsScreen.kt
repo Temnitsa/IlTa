@@ -49,6 +49,7 @@ import com.iltatrainer.app.domain.SessionBuilder
 import com.iltatrainer.app.domain.StatsCalculator
 import com.iltatrainer.app.ui.components.AccuracyBar
 import com.iltatrainer.app.ui.components.AppCard
+import com.iltatrainer.app.ui.components.BackTopBar
 import com.iltatrainer.app.ui.components.EmptyState
 import com.iltatrainer.app.ui.components.SectionIcon
 import com.iltatrainer.app.ui.components.SectionHeader
@@ -76,6 +77,7 @@ fun TopicsScreen(
     onStartQuickPractice: (selectedRuleIds: List<String>, selectedTypes: Set<String>) -> Unit,
     onStartMistakes: () -> Unit,
     onOpenSection: (sectionId: String) -> Unit,
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val sessionSize = progress.settings.sessionSize
@@ -104,7 +106,11 @@ fun TopicsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "header") {
-            Text("IlTa", style = MaterialTheme.typography.headlineMedium)
+            if (onBack != null) {
+                BackTopBar(title = "Грамматика", onBack = onBack)
+            } else {
+                Text("IlTa", style = MaterialTheme.typography.headlineMedium)
+            }
         }
 
         item(key = "learning") {

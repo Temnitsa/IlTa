@@ -1,0 +1,495 @@
+package com.iltatrainer.app.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.SystemClock
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.iltatrainer.app.data.VocabularyCard
+import com.iltatrainer.app.data.VocabularyReview
+import com.iltatrainer.app.domain.VocabularyAnswer
+import com.iltatrainer.app.domain.VocabularySrs
+import com.iltatrainer.app.ui.VoiceAnswerLauncher
+import com.iltatrainer.app.ui.components.rememberSpeaker
+import com.iltatrainer.app.ui.tr
+
+/**
+ * A flashcard session: English definition on the front, the learner recalls the word by typing it
+ * or saying it aloud. Both answer modes are always available on the same card.
+ */
+@Composable
+fun CardSessionScreen(
+    cards: List<VocabularyCard>,
+    onReview: (VocabularyReview) -> Unit,
+    onExit: () -> Unit,
+    voiceLauncher: VoiceAnswerLauncher?,
+    modifier: Modifier = Modifier,
+) {
+    if (cards.isEmpty()) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = tr("Нет карточек для повторения", "No cards to review"),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onExit) { Text(tr("Назад", "Back")) }
+        }
+        return
+    }
+
+    var index by rememberSaveable { mutableIntStateOf(0) }
+    var answers by rememberSaveable { mutableIntStateOf(0) }
+    var correct by rememberSaveable { mutableIntStateOf(0) }
+    var finished by rememberSaveable { mutableStateOf(false) }
+    var input by rememberSaveable { mutableStateOf("") }
+    var feedback by remember { mutableStateOf<Feedback?>(null) }
+    var listening by remember { mutableStateOf(false) }
+    var voiceStatus by remember { mutableStateOf<String?>(null) }
+    var startedAt by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var translationVisible by rememberSaveable { mutableStateOf(true) }
+
+    val card = cards[index.coerceIn(0, cards.lastIndex)]
+    val speaker = rememberSpeaker()
+    val context = LocalContext.current
+
+    fun applyResult(result: VocabularyAnswer.Result, spoken: Boolean, transcript: String?, responseMs: Long) {
+        val rating = VocabularySrs.ratingFor(result.correct, responseMs)
+        answers += 1
+        if (result.correct) correct += 1
+        feedback = Feedback(result = result, spoken = spoken, transcript = transcript)
+        onReview(
+            VocabularyReview(
+                card = card,
+                rating = rating,
+                answeredWithVoice = spoken,
+                correct = result.correct,
+                almost = result.almost,
+                exactSpelling = result.exactSpelling,
+                responseMs = responseMs,
+            ),
+        )
+        if (result.correct) {
+            speaker(card.word.lemma)
+        }
+    }
+
+    fun submitWritten() {
+        if (feedback != null || input.isBlank()) return
+        val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+        applyResult(VocabularyAnswer.checkWritten(card.word, input), spoken = false, transcript = null, responseMs = elapsed)
+    }
+
+    fun startVoice() {
+        val launcher = voiceLauncher
+        if (launcher == null || !launcher.isAvailable || feedback != null) return
+        voiceStatus = null
+        listening = true
+        launcher.startListening(
+            keyterms = (listOf(card.word.lemma) + card.word.forms).distinct(),
+            onResult = { transcript ->
+                listening = false
+                val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                applyResult(
+                    VocabularyAnswer.checkSpoken(card.word, transcript),
+                    spoken = true,
+                    transcript = transcript,
+                    responseMs = elapsed,
+                )
+            },
+            onError = { message ->
+                listening = false
+                voiceStatus = message
+            },
+        )
+    }
+
+    val micPermissionError = tr(
+        "Нужен доступ к микрофону, чтобы ответить голосом.",
+        "Microphone access is required for voice answers.",
+    )
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) startVoice() else voiceStatus = micPermissionError
+    }
+
+    val micClick: () -> Unit = {
+        if (feedback == null) {
+            if (listening) {
+                voiceLauncher?.cancel()
+                listening = false
+            } else {
+                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (granted) startVoice() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    fun next() {
+        if (index >= cards.lastIndex) {
+            finished = true
+        } else {
+            index += 1
+            input = ""
+            feedback = null
+            voiceStatus = null
+            listening = false
+            startedAt = SystemClock.elapsedRealtime()
+        }
+    }
+
+    Column(modifier = modifier.fillMaxSize().imePadding()) {
+        SessionTopBar(
+            counter = "${index + 1}/${cards.size}",
+            fraction = if (finished) 1f else (index + 1).toFloat() / cards.size,
+            onClose = onExit,
+        )
+
+        if (finished) {
+            SessionSummary(
+                total = answers,
+                correct = correct,
+                onDone = onExit,
+            )
+            return@Column
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = tr("Вспомните английское слово", "Recall the English word"),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text(
+                        text = partOfSpeechLabel(card.word.pos),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = card.sense.definition,
+                        style = MaterialTheme.typography.titleMedium.copy(lineHeight = 24.sp),
+                    )
+                }
+            }
+
+            if (feedback == null) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    enabled = !listening,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text(tr("Напишите слово", "Type the word")) },
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { submitWritten() }),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { submitWritten() },
+                        enabled = input.isNotBlank() && !listening,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(tr("Проверить", "Check"))
+                    }
+                    val launcher = voiceLauncher
+                    val micEnabled = launcher?.isAvailable == true && feedback == null
+                    Surface(
+                        onClick = micClick,
+                        enabled = micEnabled,
+                        modifier = Modifier.size(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (listening) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        contentColor = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (listening) "⏺" else "🎤",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                        }
+                    }
+                }
+                when {
+                    listening -> Text(
+                        text = tr("Слушаю… нажмите ещё раз, чтобы отменить", "Listening… tap again to cancel"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    voiceStatus != null -> Text(
+                        text = voiceStatus.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    voiceLauncher?.isAvailable != true -> Text(
+                        text = tr(
+                            "Голосовой ответ появится после подключения модели распознавания речи.",
+                            "Voice answers will be enabled once the speech model is connected.",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                val current = feedback ?: return@Column
+                FeedbackCard(
+                    card = card,
+                    feedback = current,
+                    showTranslation = translationVisible,
+                    onToggleTranslation = { translationVisible = !translationVisible },
+                    onPronounce = { speaker(card.word.lemma) },
+                )
+                Button(
+                    onClick = { next() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        text = if (index >= cards.lastIndex) {
+                            tr("Показать результат", "Show result")
+                        } else {
+                            tr("Далее", "Next")
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+private data class Feedback(
+    val result: VocabularyAnswer.Result,
+    val spoken: Boolean,
+    val transcript: String?,
+)
+
+@Composable
+private fun SessionTopBar(counter: String, fraction: Float, onClose: () -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Filled.Close, contentDescription = tr("Выйти", "Exit"))
+            }
+            Text(
+                text = tr("Карточки", "Cards"),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = counter,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(end = 16.dp),
+            )
+        }
+        LinearProgressIndicator(
+            progress = { fraction.coerceIn(0f, 1f) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .height(6.dp),
+            strokeCap = StrokeCap.Round,
+            drawStopIndicator = {},
+        )
+    }
+}
+
+@Composable
+private fun FeedbackCard(
+    card: VocabularyCard,
+    feedback: Feedback,
+    showTranslation: Boolean,
+    onToggleTranslation: () -> Unit,
+    onPronounce: () -> Unit,
+) {
+    val correct = feedback.result.correct
+    val container = when {
+        !correct -> MaterialTheme.colorScheme.errorContainer
+        feedback.result.almost -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val content = when {
+        !correct -> MaterialTheme.colorScheme.onErrorContainer
+        feedback.result.almost -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = container,
+        contentColor = content,
+    ) {
+        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = when {
+                    !correct -> tr("✕ Неверно", "✕ Not quite")
+                    feedback.result.almost -> tr("≈ Почти", "≈ Almost")
+                    else -> tr("✓ Верно", "✓ Correct")
+                },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = card.word.lemma,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (card.word.ipa.isNotBlank()) {
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        text = "/${card.word.ipa}/",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onPronounce) {
+                    Text("🔊", style = MaterialTheme.typography.titleLarge)
+                }
+            }
+            if (feedback.spoken && !feedback.transcript.isNullOrBlank()) {
+                Text(
+                    text = tr("Распознано: ${feedback.transcript}", "Recognized: ${feedback.transcript}"),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            val example = card.sense.examples.firstOrNull()
+            if (example != null) {
+                HorizontalDivider(color = content.copy(alpha = 0.2f))
+                Text(example.en, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                if (example.ru.isNotBlank()) {
+                    if (showTranslation) {
+                        Text(example.ru, style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        TextButton(onClick = onToggleTranslation) {
+                            Text(tr("Показать перевод", "Show translation"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionSummary(total: Int, correct: Int, onDone: () -> Unit) {
+    val percent = if (total == 0) 0 else correct * 100 / total
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = tr("Сессия завершена", "Session complete"),
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = tr("$correct из $total верно · $percent%", "$correct of $total correct · $percent%"),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = onDone,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+            shape = RoundedCornerShape(12.dp),
+        ) {
+            Text(tr("Готово", "Done"))
+        }
+    }
+}
+
+@Composable
+private fun partOfSpeechLabel(pos: String): String = when (pos) {
+    "noun" -> tr("существительное", "noun")
+    "verb" -> tr("глагол", "verb")
+    "adjective" -> tr("прилагательное", "adjective")
+    "adverb" -> tr("наречие", "adverb")
+    else -> pos
+}
