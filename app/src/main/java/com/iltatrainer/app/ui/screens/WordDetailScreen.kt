@@ -27,11 +27,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.iltatrainer.app.data.CardSchedule
 import com.iltatrainer.app.data.VocabularyWord
 import com.iltatrainer.app.data.WordFamiliarity
 import com.iltatrainer.app.domain.RadarMetric
-import com.iltatrainer.app.domain.VocabularySrs
 import com.iltatrainer.app.ui.components.AppCard
 import com.iltatrainer.app.ui.components.BackTopBar
 import com.iltatrainer.app.ui.components.RadarChart
@@ -43,7 +41,6 @@ import com.iltatrainer.app.ui.tr
 fun WordDetailScreen(
     word: VocabularyWord,
     familiarity: WordFamiliarity,
-    schedules: List<CardSchedule>,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -117,40 +114,6 @@ fun WordDetailScreen(
                 }
             }
 
-            item(key = "schedule") {
-                val nextDue = schedules.filter { it.reps > 0 }.minByOrNull { it.dueAt }
-                AppCard {
-                    Text(
-                        text = tr("Интервальное повторение", "Spaced repetition"),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = when {
-                            schedules.isEmpty() || schedules.all { it.reps == 0 } ->
-                                tr("Карточка ещё не повторялась", "This card has not been reviewed yet")
-                            nextDue == null ->
-                                tr("Скоро появится снова", "Will come back soon")
-                            else -> tr(
-                                "Следующее повторение через ${daysUntil(nextDue.dueAt)} дн.",
-                                "Next review in ${daysUntil(nextDue.dueAt)} days",
-                            )
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = tr(
-                            "Повторений: ${schedules.sumOf { it.reps }} · забываний: ${schedules.sumOf { it.lapses }}",
-                            "Reviews: ${schedules.sumOf { it.reps }} · lapses: ${schedules.sumOf { it.lapses }}",
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
             item(key = "senses-header") {
                 SectionHeader(tr("Значения", "Meanings"))
             }
@@ -216,10 +179,4 @@ private fun partOfSpeechLabel(pos: String): String = when (pos) {
     "adjective" -> tr("прилагательное", "adjective")
     "adverb" -> tr("наречие", "adverb")
     else -> pos
-}
-
-private fun daysUntil(dueAt: Long): Int {
-    val diff = dueAt - System.currentTimeMillis()
-    if (diff <= 0L) return 0
-    return (diff / VocabularySrs.DAY_MS).toInt().coerceAtLeast(1)
 }

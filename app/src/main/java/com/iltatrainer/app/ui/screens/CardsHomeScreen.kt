@@ -14,34 +14,36 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.iltatrainer.app.data.VocabularyLoadResult
+import com.iltatrainer.app.data.VocabularyState
 import com.iltatrainer.app.ui.components.AppCard
 import com.iltatrainer.app.ui.components.BackTopBar
 import com.iltatrainer.app.ui.components.EmptyState
+import com.iltatrainer.app.ui.components.KnowledgeGraph
 import com.iltatrainer.app.ui.components.SectionHeader
 import com.iltatrainer.app.ui.tr
 
 /**
- * The Cards section: daily review, dictionary entry point and word-band settings.
+ * The Cards section: knowledge graph, daily review, dictionary entry point and word-band settings.
  */
 @Composable
 fun CardsHomeScreen(
     vocabulary: VocabularyLoadResult,
+    state: VocabularyState,
     dueCount: Int,
     newCount: Int,
-    knownWords: Int,
-    reviewsToday: Int,
     onBack: () -> Unit,
     onStartSession: () -> Unit,
     onOpenDictionary: () -> Unit,
+    onOpenWord: (wordId: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier.fillMaxSize()) {
@@ -56,45 +58,24 @@ fun CardsHomeScreen(
             return@Column
         }
 
+        val familiarity = remember(state.familiarity) { state.familiarity }
         val sessionCards = dueCount + newCount
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item(key = "stats") {
+            item(key = "graph") {
                 AppCard {
-                    Text(
-                        text = tr("Словарный запас", "Vocabulary"),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    KnowledgeGraph(
+                        words = vocabulary.words,
+                        familiarity = familiarity,
+                        onOpenWord = onOpenWord,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(280.dp),
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        StatPill(
-                            value = "${vocabulary.words.size}",
-                            label = tr("слов в базе", "words in pack"),
-                            modifier = Modifier.weight(1f),
-                        )
-                        StatPill(
-                            value = "$knownWords",
-                            label = tr("уверенно знаю", "confident"),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        StatPill(
-                            value = "$dueCount",
-                            label = tr("к повторению", "due"),
-                            modifier = Modifier.weight(1f),
-                        )
-                        StatPill(
-                            value = "$reviewsToday",
-                            label = tr("повторено сегодня", "reviewed today"),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
                 }
             }
 
@@ -167,69 +148,6 @@ fun CardsHomeScreen(
                     }
                 }
             }
-
-            item(key = "licences") {
-                AppCard {
-                    Text(
-                        text = tr("Источники данных", "Data sources"),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = tr(
-                            "Частотность: FrequencyWords (CC BY-SA 4.0). Определения: Open English WordNet " +
-                                "(CC BY 4.0). Примеры: Tatoeba (CC BY 2.0 FR).",
-                            "Frequency: FrequencyWords (CC BY-SA 4.0). Definitions: Open English WordNet " +
-                                "(CC BY 4.0). Examples: Tatoeba (CC BY 2.0 FR).",
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            item(key = "about") {
-                AppCard {
-                    Text(
-                        text = tr("Как это работает", "How it works"),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = tr(
-                            "Английское определение → вспомните слово. Можно написать или сказать вслух: " +
-                                "после каждого ответа планировщик решает, когда показать карточку снова.",
-                            "English definition → recall the word. Type it or say it aloud: after every answer " +
-                                "the scheduler decides when the card comes back.",
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatPill(value: String, label: String, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

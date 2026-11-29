@@ -5,11 +5,19 @@ import android.os.Build
 import android.os.StatFs
 import android.util.Log
 import ai.moonshine.voice.JNI as MoonshineJni
+import ai.moonshine.voice.TranscriptEvent
+import ai.moonshine.voice.TranscriptLine
 import ai.moonshine.voice.Transcriber
+import ai.moonshine.voice.TranscriberOption
 import java.io.File
 import java.io.IOException
+import java.util.Locale
+import java.util.function.Consumer
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -66,6 +74,14 @@ object AsrEngine {
 
     private const val MIN_AUDIO_SECONDS = 0.15f
     private const val EXTRACTION_MARGIN_BYTES = 4L * 1024L * 1024L
+
+    /**
+     * Lower the VAD speech-probability threshold (default 0.5) so quiet, short card answers
+     * still produce a segment. Options are read at model-load time, not per transcription.
+     */
+    private val TRANSCRIBER_OPTIONS = listOf(
+        TranscriberOption("vad_threshold", "0.35"),
+    )
 
     /**
      * Exact files (and uncompressed sizes) the Moonshine streaming loader expects in the model
@@ -129,31 +145,66 @@ object AsrEngine {
             return@withContext VoiceResult(null, "Запись не найдена")
         }
 
+        var phase = "audio"
         try {
             val audio = WavDecoder.decode(wavFile)
             if (audio.samples.size < audio.sampleRate * MIN_AUDIO_SECONDS) {
                 return@withContext VoiceResult(null, "Запись слишком короткая")
             }
+            phase = "model"
             val engine = ensureLoaded(context.applicationContext)
+            phase = "recognize"
+            val coroutineContext = currentCoroutineContext()
 
             transcribeMutex.withLock {
                 if (!engine.isLoaded) {
                     return@withLock VoiceResult(null, "Распознавание речи остановлено")
                 }
                 engine.setKeyterms(sanitizeKeyterms(keyterms))
-                val transcript = engine.transcribeWithoutStreaming(audio.samples, audio.sampleRate)
-                val text = (transcript.lines ?: emptyList()).asSequence()
-                    .map { it.text.orEmpty() }
-                    .filter { it.isNotBlank() }
-                    .joinToString(" ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
 
-                if (text.isEmpty()) {
-                    VoiceResult(null, "Речь не распознана, попробуйте ещё раз")
-                } else {
-                    VoiceResult(text)
+                // The bundled Tiny Streaming model is a streaming architecture: feed the WAV
+                // incrementally through the stream API and let stop() flush the final line.
+                // This is the primary path; a second streaming pass with a different chunk
+                // size/update interval covers edge cases, and the batch API is only a last
+                // resort for native builds where the streaming path returns nothing.
+                val streaming = runStreamingAttempt(
+                    engine = engine,
+                    audio = audio,
+                    chunkSeconds = 0.10,
+                    updateInterval = 0.30,
+                    coroutineContext = coroutineContext,
+                )
+                if (streaming.text.isNotBlank()) {
+                    return@withLock VoiceResult(streaming.text)
                 }
+                Log.w(TAG, "Streaming pass 1 produced no text (${streaming.error ?: "empty"})")
+
+                val retry = runStreamingAttempt(
+                    engine = engine,
+                    audio = audio,
+                    chunkSeconds = 0.20,
+                    updateInterval = 0.45,
+                    coroutineContext = coroutineContext,
+                )
+                if (retry.text.isNotBlank()) {
+                    return@withLock VoiceResult(retry.text)
+                }
+                Log.w(TAG, "Streaming pass 2 produced no text (${retry.error ?: "empty"})")
+
+                val batch = runBatchAttempt(engine, audio)
+                if (batch.text.isNotBlank()) {
+                    return@withLock VoiceResult(batch.text)
+                }
+
+                // The batch fallback is optional and known to differ across native builds;
+                // report an engine error only when a streaming pass itself failed.
+                val hadError = streaming.error != null || retry.error != null
+                Log.w(
+                    TAG,
+                    "ASR empty: duration=${audio.durationSeconds}s rate=${audio.sampleRate}Hz " +
+                        "errors=${streaming.error ?: retry.error ?: batch.error ?: "none"}",
+                )
+                VoiceResult(null, diagnosticMessage(audio, hadError))
             }
         } catch (e: CancellationException) {
             throw e
@@ -165,12 +216,13 @@ object AsrEngine {
             Log.e(TAG, "Moonshine native library could not be loaded", e)
             VoiceResult(null, "Офлайн-распознавание недоступно на этом устройстве")
         } catch (e: Throwable) {
-            Log.e(TAG, "transcribe failed", e)
+            Log.e(TAG, "transcribe failed in phase=$phase", e)
             val nativeFailure = e.cause is UnsatisfiedLinkError
-            val message = if (nativeFailure) {
-                "Офлайн-распознавание недоступно на этом устройстве"
-            } else {
-                "Не удалось распознать речь"
+            val message = when {
+                nativeFailure -> "Офлайн-распознавание недоступно на этом устройстве"
+                phase == "audio" -> "Не удалось прочитать запись. Попробуйте ещё раз."
+                phase == "model" -> "Не удалось подготовить офлайн-модель. Попробуйте ещё раз."
+                else -> "Не удалось распознать речь (ошибка движка). Попробуйте ещё раз."
             }
             VoiceResult(null, message)
         }
@@ -182,6 +234,137 @@ object AsrEngine {
         wavFile: File,
         keyterms: List<String> = emptyList(),
     ): VoiceResult = transcribe(context, wavFile, keyterms)
+
+    /**
+     * One streaming transcription attempt: start the stream, feed the whole recording in
+     * chunks, force the final update with stop(), and collect line events from a listener.
+     * The stream is stopped even when feeding throws, so the next attempt starts clean.
+     */
+    private fun runStreamingAttempt(
+        engine: Transcriber,
+        audio: WavDecoder.Audio,
+        chunkSeconds: Double,
+        updateInterval: Double,
+        coroutineContext: CoroutineContext,
+    ): AttemptResult {
+        val collector = StreamingTranscriptCollector()
+        engine.setUpdateInterval(updateInterval)
+        engine.addListener(collector)
+
+        var started = false
+        var stopped = false
+        var failure: Throwable? = null
+        try {
+            engine.start()
+            started = true
+
+            val chunkSamples = maxOf(1, (audio.sampleRate * chunkSeconds).toInt())
+            var offset = 0
+            while (offset < audio.samples.size) {
+                coroutineContext.ensureActive()
+                val end = minOf(offset + chunkSamples, audio.samples.size)
+                engine.addAudio(audio.samples.copyOfRange(offset, end), audio.sampleRate)
+                offset = end
+            }
+            engine.stop()
+            stopped = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            failure = t
+        } finally {
+            // Leave the native stream clean for the next attempt, even if start/addAudio failed.
+            if (!stopped) {
+                runCatching { engine.stop() }
+            }
+            engine.removeListener(collector)
+        }
+
+        return AttemptResult(collector.text(), failure ?: collector.error)
+    }
+
+    /** Last-resort decode through the batch helper; kept for native builds where streams fail. */
+    private fun runBatchAttempt(engine: Transcriber, audio: WavDecoder.Audio): AttemptResult {
+        return try {
+            val transcript = engine.transcribeWithoutStreaming(audio.samples, audio.sampleRate)
+            AttemptResult(collectLineText(transcript.lines), null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            AttemptResult("", t)
+        }
+    }
+
+    private fun collectLineText(lines: List<TranscriptLine>?): String {
+        return (lines ?: emptyList()).asSequence()
+            .map { it.text.orEmpty() }
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun diagnosticMessage(audio: WavDecoder.Audio, hadError: Boolean): String {
+        val seconds = String.format(Locale.US, "%.1f", audio.durationSeconds)
+        val rate = if (audio.sampleRate % 1000 == 0) {
+            "${audio.sampleRate / 1000} кГц"
+        } else {
+            String.format(Locale.US, "%.1f кГц", audio.sampleRate / 1000.0)
+        }
+        return if (hadError) {
+            "Не удалось распознать речь (запись $seconds с, $rate; ошибка движка). Попробуйте ещё раз."
+        } else {
+            "Речь не распознана (запись $seconds с, $rate; пустая расшифровка). Попробуйте ещё раз."
+        }
+    }
+
+    private data class AttemptResult(val text: String, val error: Throwable?)
+
+    /**
+     * Collects the latest text per transcript line from [TranscriptEvent]s. Lines are joined
+     * in start-time order; a later empty update never erases text that was already emitted.
+     */
+    private class StreamingTranscriptCollector : Consumer<TranscriptEvent> {
+
+        private data class Line(val text: String, val startTime: Float)
+
+        private val lines = LinkedHashMap<Long, Line>()
+
+        @Volatile
+        var error: Throwable? = null
+            private set
+
+        @Synchronized
+        override fun accept(event: TranscriptEvent) {
+            when (event) {
+                is TranscriptEvent.LineStarted -> record(event.line)
+                is TranscriptEvent.LineUpdated -> record(event.line)
+                is TranscriptEvent.LineTextChanged -> record(event.line)
+                is TranscriptEvent.LineCompleted -> record(event.line)
+                is TranscriptEvent.Error -> error = event.cause
+                else -> Unit
+            }
+        }
+
+        @Synchronized
+        private fun record(line: TranscriptLine) {
+            val incoming = line.text?.trim().orEmpty()
+            val previous = lines[line.id]
+            lines[line.id] = Line(
+                text = incoming.ifEmpty { previous?.text.orEmpty() },
+                startTime = line.startTime,
+            )
+        }
+
+        @Synchronized
+        fun text(): String {
+            return lines.values
+                .sortedBy { it.startTime }
+                .joinToString(" ") { it.text }
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+    }
 
     /**
      * Frees the native model and the memory it holds. Optional: the model lives for the process
@@ -217,7 +400,7 @@ object AsrEngine {
     }
 
     private fun loadTranscriber(modelDir: File): Transcriber {
-        val engine = Transcriber()
+        val engine = Transcriber(TRANSCRIBER_OPTIONS)
         try {
             engine.loadFromFiles(modelDir.absolutePath, MODEL_ARCH)
         } catch (t: Throwable) {

@@ -33,11 +33,14 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
 ```
 
 `startListening` records a 16 kHz mono PCM16 answer with `AudioRecord` into a temporary WAV in
-`context.cacheDir`, auto-stops after ~1.2 s of silence (RMS threshold 0.015) or 8 s maximum, then
-calls `AsrEngine.transcribe` with the supplied key terms. `onResult`/`onError` are delivered on
-the main thread and the temporary file is always deleted. `cancel()` stops the recording or
-cancels the pending recognition without invoking a callback. If `RECORD_AUDIO` was revoked,
-`onError` receives a Russian message instead of a `SecurityException` crash.
+`context.cacheDir`, auto-stops after ~1.2 s of **silence following detected speech** (RMS
+threshold 0.008, median of three 20 ms windows), or 10 s maximum, then calls
+`AsrEngine.transcribe` with the supplied key terms. It never auto-stops before 900 ms of audio;
+if no speech is detected the hard 10 s cap ends the recording. `onResult`/`onError` are delivered
+on the main thread and the temporary file is always deleted.
+`cancel()` stops the recording or cancels the pending recognition without invoking a callback.
+If `RECORD_AUDIO` was revoked, `onError` receives a Russian message instead of a
+`SecurityException` crash.
 
 ### `AsrEngine` — lower-level WAV API
 
@@ -70,6 +73,27 @@ corrupt the native state.
 `isAvailable` is cheap and cached. It returns `false` on a device whose ABI has no Moonshine native
 library (32-bit x86) or if the model assets are missing from the build. Use it to hide the
 microphone button gracefully.
+
+#### Streaming decoder
+
+The bundled model is a **streaming** architecture. `transcribe` therefore drives the SDK's
+streaming API rather than the one-shot helper:
+
+1. `Transcriber.setKeyterms(list)` — bias toward the expected answer.
+2. `Transcriber.start()` — reset the default stream and its transcript.
+3. `Transcriber.addAudio(floatArray, sampleRate)` — feed the decoded WAV in 100 ms chunks
+   (~1600 samples at 16 kHz); Moonshine runs its own VAD and emits interim line events.
+4. `Transcriber.stop()` — force the final decode of the trailing segment.
+5. A `java.util.function.Consumer<TranscriptEvent>` added with `addListener(...)` collects
+   `LineStarted` / `LineUpdated` / `LineTextChanged` / `LineCompleted` text per line id; lines
+   are joined in start-time order and whitespace-normalized.
+
+If the first pass returns no text, `transcribe` retries once with 200 ms chunks and a 0.45 s
+update interval. Only if both streaming passes are empty does it try the batch
+`transcribeWithoutStreaming(...)` helper as a last resort (some native builds differ); if that
+fails too, the error message reports duration, sample rate and whether the failure was an
+exception or an empty transcript. The model is loaded with `vad_threshold=0.35` (default 0.5)
+so quiet card answers still produce a speech segment.
 
 ### UI call
 
@@ -195,8 +219,8 @@ the upstream licence notices with the source distribution.
   signatures). The unused model-download path (`androidx.work` / OkHttp) is excluded in
   `app/build.gradle.kts`, so WorkManager's boot/foreground-service permissions and
   components are not merged into the app.
-* **Measured `debug` APK: 108,087,114 bytes (103.1 MiB)** at
-  `app/build/outputs/apk/debug/app-debug.apk`; **release APK: 102,838,085 bytes (98.1 MiB)** at
+* **Measured `debug` APK: 107,542,297 bytes (102.6 MiB)** at
+  `app/build/outputs/apk/debug/app-debug.apk`; **release APK: 103,114,137 bytes (98.3 MiB)** at
   `app/build/outputs/apk/release/app-release.apk` (same assets, minify disabled).
 
 For a single APK this is expected: every device gets all three ABIs. A Play App Bundle or ABI
@@ -211,8 +235,11 @@ set.
   `assets/moonshine/tiny-streaming-en/`.
 * `./scripts/gradle.sh :app:assembleRelease` — success, including `lintVitalRelease`. Release APK
   also contains all 8 model assets and the arm64/armv7/x86_64 Moonshine libraries.
-* `aapt2 dump badging` — package still `com.iltatrainer.app`, `versionCode 22`,
-  `versionName 3.6.1`, minSdk 26 / targetSdk 35, `RECORD_AUDIO` present, microphone declared
+* The streaming refactor was compiled in both build types; no Android runtime is available here,
+  so the start/addAudio/stop sequence and VAD change are verified structurally and by API
+  signatures, not by an on-device transcription.
+* `aapt2 dump badging` — package still `com.iltatrainer.app`, `versionCode 23`,
+  `versionName 3.7.0`, minSdk 26 / targetSdk 35, `RECORD_AUDIO` present, microphone declared
   as not required.
 * Native `.so` files were checked for 16 KB ELF `PT_LOAD` alignment (all `arm64-v8a` Moonshine
   libraries are aligned to `0x4000`), so Android 15 16 KB-page devices are supported.
@@ -233,9 +260,14 @@ set.
   the UI rather than assuming instant results.
 * The engine expects a file, not a byte array; write the WAV header correctly (RIFF, fmt, data).
   `WavDecoder` tolerates extra chunks (`LIST`, `JUNK`) and streamed `0xFFFFFFFF` data sizes.
+* `VoiceResult.error` is user-facing Russian with a short diagnostic parenthetical: recording
+  duration, sample rate, and whether the transcript was empty or the engine raised an error.
+  The full exception/stack is logged under the `AsrEngine` logcat tag.
 * `MoonshineVoiceLauncher` is stateless between sessions and holds a process-wide coroutine
   scope; call `cancel()` when leaving the cards screen. It does not request the permission
   itself — the cards UI keeps its existing `RECORD_AUDIO` request.
+* The first streaming pass is 0.1 s chunks; if it is empty, a 0.2 s-chunk pass runs before the
+  legacy batch fallback. This costs a couple of seconds only when recognition fails.
 * Minification is currently disabled (`isMinifyEnabled = false`). If R8 is enabled later, keep
   `ai.moonshine.voice.**` (JNI callbacks and native method names) or ASR will fail at link time.
 * On a device where the mic is already in use, `AudioRecord` initialization or `read` fails and

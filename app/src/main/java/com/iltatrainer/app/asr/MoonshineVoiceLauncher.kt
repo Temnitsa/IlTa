@@ -25,9 +25,10 @@ import kotlinx.coroutines.withContext
  * [VoiceAnswerLauncher] implementation backed by [AsrEngine] and the bundled Moonshine model.
  *
  * It records a short answer with [AudioRecord] into a temporary 16 kHz mono PCM16 WAV in
- * `cacheDir`, stops automatically after ~1.2 s of silence (RMS threshold) or 8 s maximum, then
- * transcribes that file with the expected word as a key term. Callbacks are delivered on the
- * main thread. The temporary WAV is always deleted, including when the user cancels.
+ * `cacheDir`, stops automatically after ~1.2 s of silence that follows detected speech, or 10 s
+ * maximum, then transcribes that file with the expected word as a key term. Callbacks are
+ * delivered on the main thread. The temporary WAV is always deleted, including when the user
+ * cancels.
  *
  * The UI owns the RECORD_AUDIO permission request; this class only guards against a missing
  * grant and reports a Russian error instead of crashing.
@@ -117,8 +118,10 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
     }
 
     /**
-     * Records until ~1.2 s of silence after at least 400 ms, or 8 s in total, and writes the
-     * captured PCM into a WAV file in the cache directory.
+     * Records until ~1.2 s of silence that follows detected speech (and at least 900 ms of
+     * audio), or 10 s in total, then writes the captured PCM into a WAV file in the cache
+     * directory. The silence detector uses a median of three 20 ms RMS windows so an isolated
+     * click or noise spike neither starts nor ends an answer.
      */
     private suspend fun recordWav(outputFile: File, myGeneration: Long) {
         val sampleRate = chooseSampleRate()
@@ -147,8 +150,10 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
         activeRecorder = recorder
         val pcm = ByteArrayOutputStream(sampleRate * 2 * MAX_RECORD_SECONDS)
         val buffer = ShortArray(chunkSamples)
+        val rmsSmoother = RmsSmoother()
         var totalSamples = 0L
         var silentSamples = 0L
+        var heardSpeech = false
         var started = false
         val wallStartMs = SystemClock.elapsedRealtime()
 
@@ -156,6 +161,9 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
             currentCoroutineContext().ensureActive()
             recorder.startRecording()
             started = true
+            if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("AudioRecord did not enter recording state")
+            }
 
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -177,15 +185,17 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
                 }
                 totalSamples += read
 
-                if (rootMeanSquare(buffer, read) < SILENCE_RMS) {
-                    silentSamples += read
-                } else {
+                val smoothedRms = rmsSmoother.add(rootMeanSquare(buffer, read))
+                if (smoothedRms >= SILENCE_RMS) {
+                    heardSpeech = true
                     silentSamples = 0L
+                } else if (heardSpeech) {
+                    silentSamples += read
                 }
 
                 val elapsedMs = totalSamples * 1000L / sampleRate
                 val silentMs = silentSamples * 1000L / sampleRate
-                if (elapsedMs >= MIN_RECORD_MS && silentMs >= SILENCE_STOP_MS) break
+                if (heardSpeech && elapsedMs >= MIN_RECORD_MS && silentMs >= SILENCE_STOP_MS) break
                 if (elapsedMs >= MAX_RECORD_MS) break
                 if (SystemClock.elapsedRealtime() - wallStartMs >= MAX_RECORD_MS) break
             }
@@ -250,6 +260,22 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
         }
     }
 
+    /** Median of the last few 20 ms RMS values: a single spike cannot flip the silence state. */
+    private class RmsSmoother(private val windowSize: Int = 3) {
+        private val values = FloatArray(windowSize)
+        private var count = 0
+        private var index = 0
+
+        fun add(rms: Float): Float {
+            values[index] = rms
+            index = (index + 1) % windowSize
+            if (count < windowSize) count++
+            val sorted = values.copyOf(count)
+            sorted.sort()
+            return sorted[count / 2]
+        }
+    }
+
     private fun rootMeanSquare(samples: ShortArray, count: Int): Float {
         if (count <= 0) return 0f
         var sum = 0.0
@@ -261,19 +287,19 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
     }
 
     companion object {
-        /** RMS below this is treated as silence (about -36 dBFS). */
-        private const val SILENCE_RMS = 0.015f
+        /** RMS below this is treated as silence (about -42 dBFS); deliberately forgiving. */
+        private const val SILENCE_RMS = 0.008f
 
-        /** Stop after this much continuous silence, once the answer had a chance to start. */
+        /** Stop after this much continuous silence, counted only once speech was detected. */
         private const val SILENCE_STOP_MS = 1_200L
 
-        /** Do not auto-stop on silence during the first moments of the recording. */
-        private const val MIN_RECORD_MS = 400L
+        /** Never auto-stop before this much audio, even if the detector hears silence. */
+        private const val MIN_RECORD_MS = 900L
 
         /** Hard cap for one answer. */
-        private const val MAX_RECORD_MS = 8_000L
+        private const val MAX_RECORD_MS = 10_000L
 
-        private const val MAX_RECORD_SECONDS = 8
+        private const val MAX_RECORD_SECONDS = 10
         private const val WAV_HEADER_BYTES = 44
 
         /** Preferred construction point for the cards UI. */

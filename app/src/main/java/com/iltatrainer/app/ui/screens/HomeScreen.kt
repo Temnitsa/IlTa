@@ -144,25 +144,6 @@ fun HomeScreen(
             }
         }
 
-        item(key = "coming-soon") {
-            AppCard {
-                Text(
-                    text = tr("Скоро", "Coming soon"),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = tr(
-                        "Listening, Speaking и карта мышления — следующие блоки на этом экране.",
-                        "Listening, Speaking and the thinking map are the next blocks for this screen.",
-                    ),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
     }
 }
 

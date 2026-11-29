@@ -31,6 +31,10 @@ data class VocabularyWord(
     val forms: List<String> = emptyList(),
     val ipa: String = "",
     val senses: List<VocabularySense> = emptyList(),
+    /** Optional knowledge-graph position (normalised 0..1) and semantic links to other words. */
+    val graphX: Float = Float.NaN,
+    val graphY: Float = Float.NaN,
+    val links: List<String> = emptyList(),
 ) {
     val primaryDefinition: String get() = senses.firstOrNull()?.definition.orEmpty()
     val formsOrLemma: List<String> get() = if (forms.isEmpty()) listOf(lemma) else forms

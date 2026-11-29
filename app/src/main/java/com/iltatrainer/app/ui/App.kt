@@ -42,7 +42,6 @@ import com.iltatrainer.app.data.AppContainer
 import com.iltatrainer.app.data.ContentLoadResult
 import com.iltatrainer.app.data.UpdateManager
 import com.iltatrainer.app.data.UpdateState
-import com.iltatrainer.app.data.VocabularyCard
 import com.iltatrainer.app.data.VocabularyLoadResult
 import com.iltatrainer.app.domain.PracticeMode
 import com.iltatrainer.app.domain.SessionConfig
@@ -206,10 +205,9 @@ private fun AppContent(
 
                 Screen.CardsHome -> CardsHomeScreen(
                     vocabulary = vocabulary,
+                    state = vocabularyProgress,
                     dueCount = dueCards.size,
                     newCount = newCards.size,
-                    knownWords = container.vocabularyStore.knownWords(),
-                    reviewsToday = container.vocabularyStore.reviewedToday(),
                     onBack = { navigator.pop() },
                     onStartSession = {
                         if (sessionCardIds.isNotEmpty()) {
@@ -217,6 +215,7 @@ private fun AppContent(
                         }
                     },
                     onOpenDictionary = { navigator.push(Screen.Dictionary) },
+                    onOpenWord = { wordId -> navigator.push(Screen.WordDetail(wordId)) },
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -240,9 +239,6 @@ private fun AppContent(
                         WordDetailScreen(
                             word = word,
                             familiarity = container.vocabularyStore.familiarityFor(word.id),
-                            schedules = word.senses.map { sense ->
-                                container.vocabularyStore.scheduleFor(VocabularyCard(word, sense))
-                            },
                             onBack = { navigator.pop() },
                             modifier = Modifier.fillMaxSize(),
                         )

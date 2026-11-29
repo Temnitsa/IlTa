@@ -10,7 +10,16 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.time.LocalDate
 
-/** Scheduling state of one flashcard (one word sense). */
+/**
+ * Scheduling state of one flashcard (one word sense).
+ *
+ * [stabilityDays] is the FSRS-6 memory stability in days (not the next interval itself) and
+ * [difficulty] is the FSRS difficulty in 1..10. [state], [step], [scheduledDays] and [elapsedDays]
+ * describe the FSRS card lifecycle; all of them have defaults so JSON saved by the old simplified
+ * scheduler still decodes. Legacy cards load with `state = 0` (NEW) and are migrated to REVIEW by
+ * [com.iltatrainer.app.domain.VocabularySrs.next] when they have a review history (reps > 0 and
+ * stability > 0).
+ */
 @Serializable
 data class CardSchedule(
     val stabilityDays: Double = 0.0,
@@ -20,6 +29,14 @@ data class CardSchedule(
     val lapses: Int = 0,
     val lastReview: Long = 0L,
     val lastRating: Int = 0,
+    /** FSRS state: 0 = NEW, 1 = LEARNING, 2 = REVIEW, 3 = RELEARNING. */
+    val state: Int = 0,
+    /** Current learning/relearning step index; 0 for NEW and REVIEW cards. */
+    val step: Int = 0,
+    /** Whole days between the last review and the due date (0 for minute-level steps). */
+    val scheduledDays: Int = 0,
+    /** Days elapsed since the previous review when this schedule was produced (fractional). */
+    val elapsedDays: Double = 0.0,
 )
 
 /**
