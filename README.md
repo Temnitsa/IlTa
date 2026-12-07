@@ -7,7 +7,7 @@
 > **GitHub:** [github.com/Temnitsa/IlTa](https://github.com/Temnitsa/IlTa) ·
 > **Готовый APK:** [IlTa 3.8.1](https://github.com/Temnitsa/IlTa/releases/latest) — 98,3 МБ, Android 8.0+,
 > release-подпись, package `com.iltatrainer.app`, versionCode 25.
-> SHA-256: `25f0e409514cf60465a0d1b6f74786f183072936b304e22b8f45f8bf40455c38`.
+> SHA-256: `f00512775704367b3c85e8535e713628968cc32215d3805abb2f149943353d1f`.
 > Установка: скачайте APK из Releases или `adb install -r IlTa-v3.8.1-release.apk`.
 > Размер вырос из-за встроенной модели распознавания речи (~43 МБ).
 
