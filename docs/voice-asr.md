@@ -148,25 +148,34 @@ the bias.
 
 | | |
 | --- | --- |
-| Model | Moonshine **Tiny Streaming English**, quantized `quantized_26_11_07` |
-| HF source | `moonshine-ai/moonshine-voice-assets/model/tiny-streaming-en/quantized_26_11_07/` |
+| Model | Moonshine **Tiny Streaming English**, quantized `quantized_26_11_02` |
+| HF source | `moonshine-ai/moonshine-voice-assets/model/tiny-streaming-en/quantized_26_11_02/` |
 | Architecture | `MOONSHINE_MODEL_ARCH_TINY_STREAMING` (`2`) |
 | Library | `ai.moonshine:moonshine-voice:0.1.6` (AAR, minSdk 26) |
 | Asset root | `app/src/main/assets/moonshine/tiny-streaming-en/` |
-| Total model size | **45 397 987 bytes (43.3 MiB / 45.4 MB)** |
+| Total model size | **45 398 523 bytes (43.3 MiB / 45.4 MB)** |
 
 Files (all required; the loader also prefers the split frontend, which is what is bundled):
 
 | File | Bytes | Purpose |
 | --- | ---: | --- |
 | `decoder_kv.ort` | 32 748 720 | KV-cached decoder |
-| `encoder.ort` | 7 674 856 | Audio encoder |
+| `encoder.ort` | 7 675 392 | Audio encoder |
 | `frontend.weights.ort` | 2 093 416 | Frontend weights (split frontend) |
 | `adapter.ort` | 1 319 616 | Encoder/decoder adapter |
 | `cross_kv.ort` | 1 287 504 | Cross-attention KV cache |
 | `tokenizer.bin` | 249 974 | SentencePiece-style BPE tokenizer |
 | `frontend.model.ort` | 23 392 | Frontend graph (split frontend) |
 | `streaming_config.json` | 509 | Streaming dimensions / state shapes |
+
+> **Keep the model revision aligned with the pinned SDK.** `ai.moonshine:moonshine-voice:0.1.6`
+> feeds the encoder with a single `features` input and reads a single `encoded` output. The newer
+> `quantized_26_11_07` release replaced `encoder.ort` with a cache-based encoder that also expects
+> `cache` / `cache_valid` inputs; 0.1.6 does not feed them, so ONNX Runtime aborts with
+> `Missing Input: cache` in `node_select_5/GatherSliceToSplitFusion` and every transcription fails
+> with "ошибка движка". `quantized_26_11_02` is the revision the 0.1.6 catalog pins. When upgrading
+> the AAR, re-check the encoder I/O first (`strings encoder.ort | grep -E '^(features|encoded|cache)$'`).
+> The app keeps these sizes in `AsrEngine.MODEL_FILES`; extraction rejects a file whose size differs.
 
 Deliberately not bundled: `decoder_kv_with_attention.ort` (32.7 MB) is only needed for word-level
 timestamps and `frontend.ort` is the pre-split single-file frontend; the engine prefers
@@ -219,9 +228,10 @@ the upstream licence notices with the source distribution.
   signatures). The unused model-download path (`androidx.work` / OkHttp) is excluded in
   `app/build.gradle.kts`, so WorkManager's boot/foreground-service permissions and
   components are not merged into the app.
-* **Measured `debug` APK: 107,542,297 bytes (102.6 MiB)** at
-  `app/build/outputs/apk/debug/app-debug.apk`; **release APK: 103,114,137 bytes (98.3 MiB)** at
-  `app/build/outputs/apk/release/app-release.apk` (same assets, minify disabled).
+* **Measured `debug` APK: 114,521,364 bytes (109.2 MiB)** at
+  `app/build/outputs/apk/debug/app-debug.apk`; **release APK: 103,053,545 bytes (98.3 MiB)** at
+  `app/build/outputs/apk/release/app-release.apk` (same assets, minify disabled; the debug
+  variant also carries Compose UI tooling).
 
 For a single APK this is expected: every device gets all three ABIs. A Play App Bundle or ABI
 splits deliver roughly one third of the native libraries per device; dropping `armeabi-v7a`
@@ -230,25 +240,35 @@ set.
 
 ## Verification performed
 
-* `./scripts/gradle.sh :app:compileDebugKotlin` — success (app sources + `asr/` package).
+* `./scripts/gradle.sh :app:testDebugUnitTest` — all JVM tests pass, including
+  `AsrModelAssetsTest`, which pins the bundled asset sizes and the SDK-compatible encoder
+  SHA-256 (the guard for the 3.8.0 regression described above).
+* `./scripts/gradle.sh :app:connectedDebugAndroidTest` on an Android 10 (API 29) `arm64-v8a`
+  emulator — **runtime transcription verified on-device**:
+  * `AsrEngineInstrumentedTest` — model extraction (43 MiB), native load and streaming decode
+    of a spoken sentence produced `"It was the best of times, it was the worst of times."`;
+    a single spoken word (`"above"`, key term `above`) produced `"above."`; `isAvailable()` is
+    true and `transcribe` returns success/failure results instead of throwing.
+  * `MoonshineVoiceLauncherInstrumentedTest` — the launcher opens `AudioRecord`, records, writes
+    the WAV and reports exactly one main-thread callback. On the silent CI emulator microphone
+    the verdict is either the "Речь не распознана" message or a one-word hallucination from the
+    silence; either way the record → WAV → ASR chain ran end to end without the generic
+    "Не удалось записать ответ" error. (The real microphone can only be exercised on hardware.)
+  * With the `quantized_26_11_07` encoder the same tests failed with
+    `Failed to encode: Missing Input: cache`; after switching to `quantized_26_11_02` they pass.
 * `./scripts/gradle.sh :app:assembleDebug` — success. APK contains all 8 model assets under
   `assets/moonshine/tiny-streaming-en/`.
 * `./scripts/gradle.sh :app:assembleRelease` — success, including `lintVitalRelease`. Release APK
   also contains all 8 model assets and the arm64/armv7/x86_64 Moonshine libraries.
-* The streaming refactor was compiled in both build types; no Android runtime is available here,
-  so the start/addAudio/stop sequence and VAD change are verified structurally and by API
-  signatures, not by an on-device transcription.
-* `aapt2 dump badging` — package still `com.iltatrainer.app`, `versionCode 23`,
-  `versionName 3.7.0`, minSdk 26 / targetSdk 35, `RECORD_AUDIO` present, microphone declared
-  as not required.
+* `aapt2 dump badging` — package `com.iltatrainer.app`, `RECORD_AUDIO` present, microphone
+  declared as not required.
 * Native `.so` files were checked for 16 KB ELF `PT_LOAD` alignment (all `arm64-v8a` Moonshine
   libraries are aligned to `0x4000`), so Android 15 16 KB-page devices are supported.
 * A throwaway JVM unit test exercised `WavDecoder` (PCM16 mono, stereo mix-down, float32, extra
-  `JUNK` chunk, non-WAV rejection): 5/5 passed. It was removed after verification to keep the
-  change scoped to the app sources.
-* Runtime transcription could not be exercised on this machine: no Android device/emulator was
-  available. The code path is guarded by `isAvailable()`, and every failure mode returns a
-  `VoiceResult(error)` instead of crashing.
+  `JUNK` chunk, non-WAV rejection): 5/5 passed.
+* The microphone itself can only be exercised on real hardware; the emulator returns silence.
+  Recording quality (AGC/noise suppression of `VOICE_RECOGNITION`) and the 1.2 s silence
+  auto-stop therefore remain verified structurally plus by the silent-mic end-to-end test.
 
 ## Caveats
 

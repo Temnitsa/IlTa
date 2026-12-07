@@ -5,10 +5,10 @@
 с интервальным повторением и офлайн-распознаванием речи.
 
 > **GitHub:** [github.com/Temnitsa/IlTa](https://github.com/Temnitsa/IlTa) ·
-> **Готовый APK:** [IlTa 3.8.0](https://github.com/Temnitsa/IlTa/releases/latest) — 98,3 МБ, Android 8.0+,
-> release-подпись, package `com.iltatrainer.app`, versionCode 24.
-> SHA-256: `3a8516bd081a30aeab27c2864c8d11cb75e85ef3fb3aa92e008a1e29d5db8ebb`.
-> Установка: скачайте APK из Releases или `adb install -r IlTa-v3.8.0-release.apk`.
+> **Готовый APK:** [IlTa 3.8.1](https://github.com/Temnitsa/IlTa/releases/latest) — 98,3 МБ, Android 8.0+,
+> release-подпись, package `com.iltatrainer.app`, versionCode 25.
+> SHA-256: `25f0e409514cf60465a0d1b6f74786f183072936b304e22b8f45f8bf40455c38`.
+> Установка: скачайте APK из Releases или `adb install -r IlTa-v3.8.1-release.apk`.
 > Размер вырос из-за встроенной модели распознавания речи (~43 МБ).
 
 ## Возможности
@@ -218,7 +218,19 @@ scripts/gradle.sh :app:testDebugUnitTest
 - `ContentValidationTest` — 3 раздела, 23 темы, 1580 вопросов, квоты разделов, build-вопросы,
   компактные правила и визуальный словарь предлогов;
 - `VocabularyPackTest` — 1000 слов / 1688 значений, определения без спойлеров, примеры, формы;
-- `VocabularyAnswerTest` + `VocabularySrsTest` — проверка письменных/голосовых ответов и планировщик.
+- `VocabularyAnswerTest` + `VocabularySrsTest` — проверка письменных/голосовых ответов и планировщик;
+- `AsrModelAssetsTest` — размеры встроенных файлов модели и SHA-256 `encoder.ort`: ревизия модели
+  обязана совпадать с вшитой `ai.moonshine:moonshine-voice:0.1.6`, иначе распознавание падает
+  на устройстве (именно так сломался голосовой ввод в 3.8.0).
+
+Офлайн-распознавание на устройстве (нужен эмулятор или телефон):
+
+```bash
+scripts/gradle.sh :app:connectedDebugAndroidTest
+```
+
+`AsrEngineInstrumentedTest` прогоняет WAV через модель и проверяет реальную расшифровку,
+`MoonshineVoiceLauncherInstrumentedTest` — запись с микрофона, WAV и колбэк в UI.
 
 Данные словаря: [docs/vocabulary-sources.md](docs/vocabulary-sources.md) (лицензии и пайплайн).
 Голос: [docs/voice-asr.md](docs/voice-asr.md) (Moonshine, API, ограничения).
@@ -240,6 +252,10 @@ scripts/gradle.sh :app:testDebugUnitTest
 - Ручная проверка на эмуляторе Android 15: навигация, 30 вопросов в теме, фидбек,
   создание ошибки → её закрытие после «исходного + 3 похожих», рост прогресса темы,
   экспорт конфига schema 3 (с `mistakes`/`closedMistakes`), отсутствие избранного.
+- Голосовой ввод проверен на эмуляторе Android 10 (arm64): модель извлекается, загружается
+  и распознаёт речь (`"It was the best of times…"`, одиночное слово `"above"`); кнопка микрофона
+  на карточке запускает запись и показывает ошибку только для тишины. Подробности —
+  [docs/voice-asr.md](docs/voice-asr.md#verification-performed).
 
 ## Обновления
 

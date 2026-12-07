@@ -26,9 +26,10 @@ android {
         applicationId = "com.iltatrainer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 24
-        versionName = (project.findProperty("appVersionName") as String?) ?: "3.8.0"
+        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 25
+        versionName = (project.findProperty("appVersionName") as String?) ?: "3.8.1"
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -106,6 +107,12 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+
+    // On-device smoke tests for the bundled offline ASR engine (needs an emulator/device).
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

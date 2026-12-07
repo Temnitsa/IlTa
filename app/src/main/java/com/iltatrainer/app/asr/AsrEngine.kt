@@ -69,8 +69,13 @@ object AsrEngine {
     /**
      * Bump when the bundled file set changes. Used to invalidate the extracted copy after an
      * app update that ships a different model version.
+     *
+     * The bundled files must be the revision that the pinned `ai.moonshine:moonshine-voice:0.1.6`
+     * native library was built against (`quantized_26_11_02`). The newer `quantized_26_11_07`
+     * encoder takes extra `cache` inputs that 0.1.6 does not feed, so ONNX Runtime fails with
+     * "Missing Input: cache" and every transcription returns an error.
      */
-    private const val MODEL_VERSION = "tiny-streaming-en/quantized_26_11_07/v1"
+    private const val MODEL_VERSION = "tiny-streaming-en/quantized_26_11_02/v2"
 
     private const val MIN_AUDIO_SECONDS = 0.15f
     private const val EXTRACTION_MARGIN_BYTES = 4L * 1024L * 1024L
@@ -88,13 +93,16 @@ object AsrEngine {
      * directory. `frontend.model.ort` + `frontend.weights.ort` are the split frontend the
      * loader prefers; the optional attention decoder for word timestamps is deliberately not
      * bundled because the cards UI only needs the final text.
+     *
+     * `internal` so a JVM unit test can assert the bundled assets match these sizes and the
+     * pinned SDK revision (see `AsrModelAssetsTest`).
      */
-    private val MODEL_FILES: Map<String, Long> = linkedMapOf(
+    internal val MODEL_FILES: Map<String, Long> = linkedMapOf(
         "streaming_config.json" to 509L,
         "tokenizer.bin" to 249_974L,
         "frontend.model.ort" to 23_392L,
         "frontend.weights.ort" to 2_093_416L,
-        "encoder.ort" to 7_674_856L,
+        "encoder.ort" to 7_675_392L,
         "adapter.ort" to 1_319_616L,
         "cross_kv.ort" to 1_287_504L,
         "decoder_kv.ort" to 32_748_720L,
