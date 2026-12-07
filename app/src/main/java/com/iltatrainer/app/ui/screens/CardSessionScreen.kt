@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -45,7 +48,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -57,6 +65,7 @@ import com.iltatrainer.app.data.VocabularyReview
 import com.iltatrainer.app.domain.VocabularyAnswer
 import com.iltatrainer.app.domain.VocabularySrs
 import com.iltatrainer.app.ui.VoiceAnswerLauncher
+import com.iltatrainer.app.ui.VoiceInputState
 import com.iltatrainer.app.ui.components.rememberSpeaker
 import com.iltatrainer.app.ui.tr
 
@@ -96,7 +105,9 @@ fun CardSessionScreen(
     var finished by rememberSaveable { mutableStateOf(false) }
     var input by rememberSaveable { mutableStateOf("") }
     var feedback by remember { mutableStateOf<Feedback?>(null) }
-    var listening by remember { mutableStateOf(false) }
+    var voiceState by remember { mutableStateOf(VoiceInputState.IDLE) }
+    var liveText by remember { mutableStateOf("") }
+    var micPressed by remember { mutableStateOf(false) }
     var voiceStatus by remember { mutableStateOf<String?>(null) }
     var startedAt by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var translationVisible by rememberSaveable { mutableStateOf(true) }
@@ -104,6 +115,18 @@ fun CardSessionScreen(
     val card = cards[index.coerceIn(0, cards.lastIndex)]
     val speaker = rememberSpeaker()
     val context = LocalContext.current
+    val voiceActive = voiceState != VoiceInputState.IDLE
+    val micAvailable = voiceLauncher?.isAvailable == true
+
+    // Load the model while the learner reads the definition, so the first held mic press is
+    // ready almost immediately instead of copying 43 MiB after the answer was spoken.
+    LaunchedEffect(voiceLauncher) {
+        voiceLauncher?.prewarm()
+    }
+    // Leaving the session while recording must not keep the microphone open.
+    DisposableEffect(voiceLauncher) {
+        onDispose { voiceLauncher?.cancel() }
+    }
 
     fun applyResult(result: VocabularyAnswer.Result, spoken: Boolean, transcript: String?, responseMs: Long) {
         val rating = VocabularySrs.ratingFor(result.correct, responseMs)
@@ -132,15 +155,38 @@ fun CardSessionScreen(
         applyResult(VocabularyAnswer.checkWritten(card.word, input), spoken = false, transcript = null, responseMs = elapsed)
     }
 
-    fun startVoice() {
+    val micPermissionError = tr(
+        "Нужен доступ к микрофону, чтобы ответить голосом.",
+        "Microphone access is required for voice answers.",
+    )
+    val micPermissionGranted = tr(
+        "Доступ к микрофону выдан. Удерживайте 🎤 и произнесите слово.",
+        "Microphone access granted. Hold 🎤 and say the word.",
+    )
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        voiceStatus = if (granted) micPermissionGranted else micPermissionError
+    }
+
+    fun beginVoice() {
         val launcher = voiceLauncher
         if (launcher == null || !launcher.isAvailable || feedback != null) return
+        if (voiceState != VoiceInputState.IDLE) return
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
         voiceStatus = null
-        listening = true
+        liveText = ""
         launcher.startListening(
             keyterms = (listOf(card.word.lemma) + card.word.forms).distinct(),
+            onState = { state -> voiceState = state },
+            onPartial = { transcript -> liveText = transcript },
             onResult = { transcript ->
-                listening = false
+                liveText = ""
                 val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                 applyResult(
                     VocabularyAnswer.checkSpoken(card.word, transcript),
@@ -150,33 +196,14 @@ fun CardSessionScreen(
                 )
             },
             onError = { message ->
-                listening = false
+                liveText = ""
                 voiceStatus = message
             },
         )
     }
 
-    val micPermissionError = tr(
-        "Нужен доступ к микрофону, чтобы ответить голосом.",
-        "Microphone access is required for voice answers.",
-    )
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) startVoice() else voiceStatus = micPermissionError
-    }
-
-    val micClick: () -> Unit = {
-        if (feedback == null) {
-            if (listening) {
-                voiceLauncher?.cancel()
-                listening = false
-            } else {
-                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                    PackageManager.PERMISSION_GRANTED
-                if (granted) startVoice() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        }
+    fun endVoice() {
+        voiceLauncher?.stopListening()
     }
 
     fun next() {
@@ -187,7 +214,9 @@ fun CardSessionScreen(
             input = ""
             feedback = null
             voiceStatus = null
-            listening = false
+            voiceState = VoiceInputState.IDLE
+            liveText = ""
+            micPressed = false
             startedAt = SystemClock.elapsedRealtime()
         }
     }
@@ -242,12 +271,21 @@ fun CardSessionScreen(
 
             if (feedback == null) {
                 OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    enabled = !listening,
+                    value = if (voiceActive) liveText else input,
+                    onValueChange = { if (!voiceActive) input = it },
+                    readOnly = voiceActive,
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text(tr("Напишите слово", "Type the word")) },
+                    label = {
+                        Text(
+                            when (voiceState) {
+                                VoiceInputState.LISTENING -> tr("Слушаю и записываю…", "Listening…")
+                                VoiceInputState.PREPARING -> tr("Готовлю распознавание…", "Preparing…")
+                                VoiceInputState.RECOGNIZING -> tr("Распознаю речь…", "Recognizing speech…")
+                                VoiceInputState.IDLE -> tr("Напишите слово", "Type the word")
+                            },
+                        )
+                    },
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.None,
                         imeAction = ImeAction.Done,
@@ -257,7 +295,7 @@ fun CardSessionScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = { submitWritten() },
-                        enabled = input.isNotBlank() && !listening,
+                        enabled = input.isNotBlank() && !voiceActive,
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp),
@@ -265,47 +303,93 @@ fun CardSessionScreen(
                     ) {
                         Text(tr("Проверить", "Check"))
                     }
-                    val launcher = voiceLauncher
-                    val micEnabled = launcher?.isAvailable == true && feedback == null
+                    val micContentDescription = tr("Ответить голосом", "Answer by voice")
+                    val micColor = if (micPressed || voiceState != VoiceInputState.IDLE) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
                     Surface(
-                        onClick = micClick,
-                        enabled = micEnabled,
-                        modifier = Modifier.size(48.dp),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .then(
+                                if (micAvailable) {
+                                    Modifier.pointerInput(card.id, micAvailable) {
+                                        detectTapGestures(
+                                            onPress = {
+                                                micPressed = true
+                                                beginVoice()
+                                                tryAwaitRelease()
+                                                micPressed = false
+                                                endVoice()
+                                            },
+                                        )
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .semantics {
+                                contentDescription = micContentDescription
+                                role = Role.Button
+                            },
                         shape = RoundedCornerShape(12.dp),
-                        color = if (listening) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceVariant
-                        },
+                        color = micColor,
                         contentColor = MaterialTheme.colorScheme.primary,
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = if (listening) "⏺" else "🎤",
+                                text = if (voiceState == VoiceInputState.LISTENING) "⏺" else "🎤",
                                 style = MaterialTheme.typography.titleLarge,
                             )
                         }
                     }
                 }
-                when {
-                    listening -> Text(
-                        text = tr("Слушаю… нажмите ещё раз, чтобы отменить", "Listening… tap again to cancel"),
+                when (voiceState) {
+                    VoiceInputState.LISTENING -> Text(
+                        text = tr(
+                            "Слушаю… Отпустите кнопку, когда закончите.",
+                            "Listening… Release the button when you are done.",
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    voiceStatus != null -> Text(
-                        text = voiceStatus.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    voiceLauncher?.isAvailable != true -> Text(
+                    VoiceInputState.PREPARING -> Text(
                         text = tr(
-                            "Голосовой ответ появится после подключения модели распознавания речи.",
-                            "Voice answers will be enabled once the speech model is connected.",
+                            "Готовлю офлайн-распознавание…",
+                            "Preparing offline recognition…",
                         ),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.primary,
                     )
+                    VoiceInputState.RECOGNIZING -> Text(
+                        text = tr("Распознаю сказанное…", "Recognizing what you said…"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    VoiceInputState.IDLE -> when {
+                        voiceStatus != null -> Text(
+                            text = voiceStatus.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        !micAvailable -> Text(
+                            text = tr(
+                                "Голосовой ответ недоступен на этом устройстве.",
+                                "Voice answers are not available on this device.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> Text(
+                            text = tr(
+                                "Удерживайте 🎤 и произнесите слово — текст появится в поле выше.",
+                                "Hold 🎤 and say the word — the text appears in the field above.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             } else {
                 val current = feedback ?: return@Column

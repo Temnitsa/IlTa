@@ -5,13 +5,11 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.SystemClock
+import android.util.Log
 import com.iltatrainer.app.ui.VoiceAnswerLauncher
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import com.iltatrainer.app.ui.VoiceInputState
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,14 +22,18 @@ import kotlinx.coroutines.withContext
 /**
  * [VoiceAnswerLauncher] implementation backed by [AsrEngine] and the bundled Moonshine model.
  *
- * It records a short answer with [AudioRecord] into a temporary 16 kHz mono PCM16 WAV in
- * `cacheDir`, stops automatically after ~1.2 s of silence that follows detected speech, or 10 s
- * maximum, then transcribes that file with the expected word as a key term. Callbacks are
- * delivered on the main thread. The temporary WAV is always deleted, including when the user
- * cancels.
+ * The microphone audio is streamed into the recognizer while the learner speaks instead of being
+ * recorded to a file first: the UI gets a partial transcript within a few hundred milliseconds,
+ * and the answer is finished as soon as the speaker stops, not after the hard recording cap.
+ *
+ * End of speech is decided by two independent signals:
+ *  - [SpeechEndpointer], which compares the level to the measured room-noise floor (a fixed
+ *    threshold never fires in a normally noisy room and used to make every answer wait 10 s);
+ *  - the recognizer itself, which reports a finished transcript line when its VAD hears silence.
  *
  * The UI owns the RECORD_AUDIO permission request; this class only guards against a missing
- * grant and reports a Russian error instead of crashing.
+ * grant and reports a Russian error instead of crashing. Callbacks are delivered on the main
+ * thread.
  */
 class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
 
@@ -42,6 +44,9 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
     private var generation: Long = 0L
 
     @Volatile
+    private var stopRequested: Boolean = false
+
+    @Volatile
     private var activeRecorder: AudioRecord? = null
 
     private var job: Job? = null
@@ -49,63 +54,50 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
     override val isAvailable: Boolean
         get() = AsrEngine.isAvailable(appContext)
 
-    /**
-     * Starts one recording + recognition session. A previous session, if any, is cancelled
-     * first. [onResult] receives the recognized text; [onError] receives a short Russian message.
-     */
+    override fun prewarm() {
+        if (!isAvailable) return
+        scope.launch {
+            runCatching { AsrEngine.prewarm(appContext) }
+        }
+    }
+
     override fun startListening(
         keyterms: List<String>,
+        onState: (VoiceInputState) -> Unit,
+        onPartial: (transcript: String) -> Unit,
         onResult: (transcript: String) -> Unit,
         onError: (message: String) -> Unit,
     ) {
         if (!isAvailable) {
+            onState(VoiceInputState.IDLE)
             onError("Офлайн-распознавание недоступно на этом устройстве")
             return
         }
 
         cancel()
         val myGeneration = ++generation
-        val context = appContext
+        stopRequested = false
         val terms = keyterms.toList()
 
         job = scope.launch {
-            var wavFile: File? = null
-            try {
-                val outputFile = File.createTempFile("voice-answer-", ".wav", context.cacheDir)
-                wavFile = outputFile
-                withContext(Dispatchers.IO) { recordWav(outputFile, myGeneration) }
-                if (myGeneration != generation) return@launch
-
-                val result = AsrEngine.transcribe(context, outputFile, terms)
-                if (myGeneration != generation) return@launch
-
-                if (result.isSuccess) {
-                    onResult(result.text.orEmpty())
-                } else {
-                    onError(result.error ?: "Не удалось распознать речь")
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: SecurityException) {
-                if (myGeneration == generation) {
-                    onError("Нужен доступ к микрофону, чтобы ответить голосом.")
-                }
-            } catch (e: Throwable) {
-                if (myGeneration == generation) {
-                    onError("Не удалось записать ответ. Попробуйте ещё раз.")
-                }
-            } finally {
-                wavFile?.delete()
-            }
+            runSession(
+                terms = terms,
+                myGeneration = myGeneration,
+                onState = onState,
+                onPartial = onPartial,
+                onResult = onResult,
+                onError = onError,
+            )
         }
     }
 
-    /**
-     * Stops an in-flight recording or recognition. No callback is invoked after this call.
-     * Safe to call when idle.
-     */
+    override fun stopListening() {
+        stopRequested = true
+    }
+
     override fun cancel() {
         generation++
+        stopRequested = true
         activeRecorder?.let { recorder ->
             try {
                 recorder.stop()
@@ -117,163 +109,231 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
         job = null
     }
 
-    /**
-     * Records until ~1.2 s of silence that follows detected speech (and at least 900 ms of
-     * audio), or 10 s in total, then writes the captured PCM into a WAV file in the cache
-     * directory. The silence detector uses a median of three 20 ms RMS windows so an isolated
-     * click or noise spike neither starts nor ends an answer.
-     */
-    private suspend fun recordWav(outputFile: File, myGeneration: Long) {
-        val sampleRate = chooseSampleRate()
-        val chunkSamples = sampleRate / 50 // 20 ms
-        val minBufferBytes = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        if (minBufferBytes <= 0) {
-            error("AudioRecord.getMinBufferSize returned $minBufferBytes")
+    /** Runs one live voice-answer session on a background thread. */
+    private suspend fun runSession(
+        terms: List<String>,
+        myGeneration: Long,
+        onState: (VoiceInputState) -> Unit,
+        onPartial: (String) -> Unit,
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        var session: AsrEngine.LiveSession? = null
+        var recorder: ActiveRecorder? = null
+        var stopReason: StopReason? = null
+        var released = false
+
+        fun deliver(action: () -> Unit) {
+            scope.launch {
+                if (myGeneration == generation) action()
+            }
         }
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minBufferBytes, chunkSamples * 2 * 2),
-        )
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            throw IllegalStateException("AudioRecord is not initialized")
+        fun finishWithResult(result: String) {
+            deliver {
+                onState(VoiceInputState.IDLE)
+                onResult(result)
+            }
         }
 
-        activeRecorder = recorder
-        val pcm = ByteArrayOutputStream(sampleRate * 2 * MAX_RECORD_SECONDS)
-        val buffer = ShortArray(chunkSamples)
-        val rmsSmoother = RmsSmoother()
-        var totalSamples = 0L
-        var silentSamples = 0L
-        var heardSpeech = false
-        var started = false
-        val wallStartMs = SystemClock.elapsedRealtime()
+        fun finishWithError(message: String) {
+            deliver {
+                onState(VoiceInputState.IDLE)
+                onError(message)
+            }
+        }
 
         try {
+            deliver { onState(VoiceInputState.PREPARING) }
+            val live = try {
+                AsrEngine.startLiveSession(appContext, terms) { text ->
+                    if (text.isNotBlank()) deliver { onPartial(text) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "Cannot start the live ASR session", e)
+                val message = when {
+                    e is UnsatisfiedLinkError || e.cause is UnsatisfiedLinkError ->
+                        "Офлайн-распознавание недоступно на этом устройстве"
+                    e is AsrEngine.AsrException -> e.userMessage
+                    else -> "Не удалось подготовить офлайн-модель. Попробуйте ещё раз."
+                }
+                finishWithError(message)
+                return@withContext
+            }
+            session = live
+
+            // Press was shorter than the model preparation: nothing could have been said yet.
+            if (stopRequested) {
+                live.abort()
+                deliver { onState(VoiceInputState.IDLE) }
+                return@withContext
+            }
+
+            deliver { onState(VoiceInputState.LISTENING) }
+            val active = openRecorder()
+            recorder = active
+            activeRecorder = active.recorder
+
+            val endpointer = SpeechEndpointer()
+            val chunkSamples = active.sampleRate / 50 // 20 ms
+            val buffer = ShortArray(chunkSamples)
+            val floats = FloatArray(chunkSamples)
+            var totalSamples = 0L
+            val wallStartMs = SystemClock.elapsedRealtime()
+
+            val audio = active.recorder
             currentCoroutineContext().ensureActive()
-            recorder.startRecording()
-            started = true
-            if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            audio.startRecording()
+            if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 throw IllegalStateException("AudioRecord did not enter recording state")
             }
 
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val read = recorder.read(buffer, 0, buffer.size)
+                val read = audio.read(buffer, 0, buffer.size)
                 if (read < 0) {
                     throw IllegalStateException("AudioRecord.read returned $read")
                 }
                 if (read == 0) {
-                    // Blocking reads normally wait for data, but never spin forever if a
-                    // broken capture path keeps returning zero.
-                    if (SystemClock.elapsedRealtime() - wallStartMs >= MAX_RECORD_MS) break
+                    if (stopRequested) {
+                        released = true
+                        break
+                    }
+                    if (SystemClock.elapsedRealtime() - wallStartMs >= MAX_WALL_CLOCK_MS) {
+                        stopReason = StopReason.MAX_DURATION
+                        break
+                    }
                     continue
                 }
 
-                for (index in 0 until read) {
-                    val sample = buffer[index].toInt()
-                    pcm.write(sample and 0xFF)
-                    pcm.write((sample shr 8) and 0xFF)
-                }
+                val frameMs = read * 1000L / active.sampleRate
+                for (index in 0 until read) floats[index] = buffer[index] / 32768f
+                live.addAudio(if (read == floats.size) floats else floats.copyOf(read), active.sampleRate)
                 totalSamples += read
 
-                val smoothedRms = rmsSmoother.add(rootMeanSquare(buffer, read))
-                if (smoothedRms >= SILENCE_RMS) {
-                    heardSpeech = true
-                    silentSamples = 0L
-                } else if (heardSpeech) {
-                    silentSamples += read
-                }
+                val decision = endpointer.addFrame(rootMeanSquare(buffer, read), frameMs)
 
-                val elapsedMs = totalSamples * 1000L / sampleRate
-                val silentMs = silentSamples * 1000L / sampleRate
-                if (heardSpeech && elapsedMs >= MIN_RECORD_MS && silentMs >= SILENCE_STOP_MS) break
-                if (elapsedMs >= MAX_RECORD_MS) break
-                if (SystemClock.elapsedRealtime() - wallStartMs >= MAX_RECORD_MS) break
+                // The recognizer finishing a line means its VAD heard the end of the answer.
+                // Only trust it once the energy detector also heard speech: on pure silence
+                // (for example a muted or disconnected microphone) the tiny model can
+                // hallucinate a short word, and that must not become the learner's answer.
+                if (live.finishedLines > 0 && endpointer.speechHeard) {
+                    stopReason = StopReason.MODEL_LINE_COMPLETED
+                    break
+                }
+                when (decision.stopReason) {
+                    SpeechEndpointer.StopReason.SILENCE_AFTER_SPEECH -> {
+                        stopReason = StopReason.SILENCE_AFTER_SPEECH
+                        break
+                    }
+                    SpeechEndpointer.StopReason.NO_SPEECH -> {
+                        stopReason = StopReason.NO_SPEECH
+                        break
+                    }
+                    SpeechEndpointer.StopReason.MAX_DURATION -> {
+                        stopReason = StopReason.MAX_DURATION
+                        break
+                    }
+                    null -> Unit
+                }
+                if (stopRequested) {
+                    released = true
+                    break
+                }
+                if (SystemClock.elapsedRealtime() - wallStartMs >= MAX_WALL_CLOCK_MS) {
+                    stopReason = StopReason.MAX_DURATION
+                    break
+                }
             }
+
+            val durationSeconds = totalSamples.toFloat() / active.sampleRate
+            // Only the energy detector decides whether anything was actually said: the
+            // recognizer can hallucinate a word on an empty buffer.
+            val speechHeard = endpointer.speechHeard
+            Log.i(TAG, "Voice session: duration=${durationSeconds}s speechHeard=$speechHeard modelHeard=${live.speechHeard} lines=${live.finishedLines} stop=$stopReason")
+
+            if (released && !speechHeard && totalSamples < active.sampleRate / 3) {
+                // A quick tap-and-release without saying anything: stay silent instead of
+                // showing a scary error for an accidental press.
+                live.abort()
+                deliver { onState(VoiceInputState.IDLE) }
+                return@withContext
+            }
+
+            deliver { onState(VoiceInputState.RECOGNIZING) }
+            if (stopReason == StopReason.NO_SPEECH || !speechHeard) {
+                // Do not ask the recognizer about pure silence: tiny models can hallucinate a
+                // short word on an empty buffer, and "Не слышу" is the honest answer here.
+                live.abort()
+                finishWithError("Не слышу вас. Проверьте доступ к микрофону и попробуйте ещё раз.")
+                return@withContext
+            }
+            val result = live.finish(durationSeconds, active.sampleRate)
+            when {
+                result.isSuccess -> finishWithResult(result.text.orEmpty())
+                else -> finishWithError(
+                    result.error ?: "Речь не распознана. Попробуйте ещё раз.",
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecurityException) {
+            finishWithError("Нужен доступ к микрофону, чтобы ответить голосом.")
+        } catch (e: Throwable) {
+            Log.e(TAG, "Voice session failed", e)
+            finishWithError("Не удалось записать ответ. Попробуйте ещё раз.")
         } finally {
-            if (started) {
+            val active = recorder
+            if (active != null) {
                 try {
-                    recorder.stop()
+                    if (active.recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        active.recorder.stop()
+                    }
                 } catch (_: IllegalStateException) {
                     // read() may already have unblocked because cancel() stopped it.
                 }
+                active.recorder.release()
+                if (activeRecorder === active.recorder) activeRecorder = null
             }
-            recorder.release()
-            if (activeRecorder === recorder) activeRecorder = null
+            session?.abort()
         }
-
-        if (totalSamples <= 0L) {
-            error("No audio was captured")
-        }
-        if (myGeneration != generation) {
-            currentCoroutineContext().ensureActive()
-        }
-        writeWav(outputFile, pcm.toByteArray(), sampleRate)
     }
 
-    /** 16 kHz is the model's native rate; 44.1 kHz is a fallback for rare devices. */
-    private fun chooseSampleRate(): Int {
-        for (rate in intArrayOf(16_000, 44_100)) {
-            val minBuffer = AudioRecord.getMinBufferSize(
-                rate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-            if (minBuffer > 0) return rate
-        }
-        throw IllegalStateException("No supported AudioRecord sample rate")
-    }
-
-    private fun writeWav(file: File, pcm: ByteArray, sampleRate: Int) {
-        try {
-            val header = ByteBuffer.allocate(WAV_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-            header.put("RIFF".toByteArray(Charsets.US_ASCII))
-            header.putInt(36 + pcm.size)
-            header.put("WAVE".toByteArray(Charsets.US_ASCII))
-            header.put("fmt ".toByteArray(Charsets.US_ASCII))
-            header.putInt(16) // PCM fmt chunk size
-            header.putShort(1.toShort()) // PCM
-            header.putShort(1.toShort()) // mono
-            header.putInt(sampleRate)
-            header.putInt(sampleRate * 2) // byte rate: mono * 16 bit
-            header.putShort(2.toShort()) // block align
-            header.putShort(16.toShort()) // bits per sample
-            header.put("data".toByteArray(Charsets.US_ASCII))
-            header.putInt(pcm.size)
-
-            FileOutputStream(file).use { output ->
-                output.write(header.array())
-                output.write(pcm)
+    /** Opens the microphone with the best supported configuration. */
+    private fun openRecorder(): ActiveRecorder {
+        var lastError: Throwable? = null
+        for (sampleRate in SAMPLE_RATES) {
+            for (source in AUDIO_SOURCES) {
+                val minBufferBytes = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                if (minBufferBytes <= 0) continue
+                val chunkSamples = sampleRate / 50
+                val recorder = try {
+                    AudioRecord(
+                        source,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(minBufferBytes, chunkSamples * 2 * 2),
+                    )
+                } catch (e: Throwable) {
+                    lastError = e
+                    continue
+                }
+                if (recorder.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "AudioRecord ready: source=$source rate=$sampleRate Hz")
+                    return ActiveRecorder(recorder, sampleRate)
+                }
+                lastError = IllegalStateException("AudioRecord is not initialized")
+                runCatching { recorder.release() }
             }
-        } catch (e: Throwable) {
-            file.delete()
-            throw e
         }
-    }
-
-    /** Median of the last few 20 ms RMS values: a single spike cannot flip the silence state. */
-    private class RmsSmoother(private val windowSize: Int = 3) {
-        private val values = FloatArray(windowSize)
-        private var count = 0
-        private var index = 0
-
-        fun add(rms: Float): Float {
-            values[index] = rms
-            index = (index + 1) % windowSize
-            if (count < windowSize) count++
-            val sorted = values.copyOf(count)
-            sorted.sort()
-            return sorted[count / 2]
-        }
+        throw lastError ?: IllegalStateException("No supported AudioRecord configuration")
     }
 
     private fun rootMeanSquare(samples: ShortArray, count: Int): Float {
@@ -286,26 +346,35 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
         return sqrt(sum / count).toFloat()
     }
 
+    private class ActiveRecorder(val recorder: AudioRecord, val sampleRate: Int)
+
+    private enum class StopReason {
+        SILENCE_AFTER_SPEECH,
+        MODEL_LINE_COMPLETED,
+        NO_SPEECH,
+        MAX_DURATION,
+    }
+
     companion object {
-        /** RMS below this is treated as silence (about -42 dBFS); deliberately forgiving. */
-        private const val SILENCE_RMS = 0.008f
+        private const val TAG = "VoiceLauncher"
 
-        /** Stop after this much continuous silence, counted only once speech was detected. */
-        private const val SILENCE_STOP_MS = 1_200L
+        /** Source preference: voice-recognition processing first, then plain mic paths. */
+        private val AUDIO_SOURCES = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT,
+        )
 
-        /** Never auto-stop before this much audio, even if the detector hears silence. */
-        private const val MIN_RECORD_MS = 900L
+        /** 16 kHz is the model's native rate; higher rates are a fallback for rare devices. */
+        private val SAMPLE_RATES = intArrayOf(16_000, 44_100, 48_000)
 
-        /** Hard cap for one answer. */
-        private const val MAX_RECORD_MS = 10_000L
-
-        private const val MAX_RECORD_SECONDS = 10
-        private const val WAV_HEADER_BYTES = 44
+        /** When the capture read never returns data, give up instead of spinning forever. */
+        private const val MAX_WALL_CLOCK_MS = 12_000L
 
         /** Preferred construction point for the cards UI. */
         fun create(context: Context): VoiceAnswerLauncher = MoonshineVoiceLauncher(context)
 
-        /** Alias for [create], usable as a small factory reference. */
+        /** Alias for [create]. */
         fun from(context: Context): VoiceAnswerLauncher = MoonshineVoiceLauncher(context)
     }
 }

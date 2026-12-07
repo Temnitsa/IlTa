@@ -2,49 +2,73 @@
 
 IlTa can check a short **spoken** answer fully offline: the APK bundles the
 [Moonshine Voice](https://github.com/moonshine-ai/moonshine) Tiny Streaming English model and
-transcribes a WAV recording of the answer, biased toward the expected word.
+streams the microphone audio into it while the learner speaks, biased toward the expected word.
 
-No network access, no model download, and no Google/cloud speech service is involved. The
-recording is processed in-process by ONNX Runtime.
+The words appear in the answer field as they are recognized, and the answer is finished about a
+second after the speaker stops talking — not after a fixed recording cap. No network access, no
+model download, and no Google/cloud speech service is involved; audio is processed in-process by
+ONNX Runtime.
 
 ## Public API
 
-Package: `com.iltatrainer.app.asr`.
-
-### `MoonshineVoiceLauncher` — what the cards UI should use
-
-Implements the existing `com.iltatrainer.app.ui.VoiceAnswerLauncher` interface:
+Package: `com.iltatrainer.app.asr`; the UI-facing interface is
+`com.iltatrainer.app.ui.VoiceAnswerLauncher`:
 
 ```kotlin
-class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
-    override val isAvailable: Boolean
-    override fun startListening(
+enum class VoiceInputState { PREPARING, LISTENING, RECOGNIZING, IDLE }
+
+interface VoiceAnswerLauncher {
+    val isAvailable: Boolean
+    fun prewarm()
+    fun startListening(
         keyterms: List<String>,
+        onState: (VoiceInputState) -> Unit,
+        onPartial: (transcript: String) -> Unit,
         onResult: (transcript: String) -> Unit,
         onError: (message: String) -> Unit,
     )
-    override fun cancel()
-
-    companion object {
-        fun create(context: Context): VoiceAnswerLauncher
-        fun from(context: Context): VoiceAnswerLauncher   // alias
-    }
+    fun stopListening()
+    fun cancel()
 }
 ```
 
-`startListening` records a 16 kHz mono PCM16 answer with `AudioRecord` into a temporary WAV in
-`context.cacheDir`, auto-stops after ~1.2 s of **silence following detected speech** (RMS
-threshold 0.008, median of three 20 ms windows), or 10 s maximum, then calls
-`AsrEngine.transcribe` with the supplied key terms. It never auto-stops before 900 ms of audio;
-if no speech is detected the hard 10 s cap ends the recording. `onResult`/`onError` are delivered
-on the main thread and the temporary file is always deleted.
-`cancel()` stops the recording or cancels the pending recognition without invoking a callback.
-If `RECORD_AUDIO` was revoked, `onError` receives a Russian message instead of a
-`SecurityException` crash.
+### `MoonshineVoiceLauncher` — what the cards UI uses
 
-### `AsrEngine` — lower-level WAV API
+```kotlin
+class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher { ... }
 
-Use this only if the UI already has its own WAV file (the launcher covers the normal path):
+companion object {
+    fun create(context: Context): VoiceAnswerLauncher
+    fun from(context: Context): VoiceAnswerLauncher   // alias
+}
+```
+
+`prewarm()` loads (and on first use extracts) the model in the background while the learner reads
+the card, so the first held press does not wait for the 43 MiB extraction.
+
+`startListening(...)` opens `AudioRecord` (16 kHz mono PCM16, with `VOICE_RECOGNITION` → `MIC` →
+`DEFAULT` source and 16 kHz → 44.1 kHz → 48 kHz fallbacks for unusual devices), prepares a live
+`AsrEngine` session, and streams 20 ms chunks into it:
+
+* `onState(PREPARING)` while the model is still loading;
+* `onState(LISTENING)` when recording starts, followed by `onPartial(...)` a few times per second
+  with the words recognized so far (the cards screen shows them in the answer field);
+* `onState(RECOGNIZING)` after recording ends;
+* exactly one `onResult(transcript)` or `onError(message)` after that, then `onState(IDLE)`.
+
+Recording ends when the answer is complete: after ~0.9 s of silence relative to the measured
+room-noise floor and to the loudest part of the utterance, or as soon as the recognizer's own VAD
+completes the transcript line. If nothing speech-like is heard, the attempt ends after 6 s with
+"Не слышу вас" instead of waiting for the 10 s cap. The energy-based endpointing is described in
+[End of speech](#end-of-speech-endpointing).
+
+`stopListening()` ends the recording and starts the final recognition (the cards screen calls it
+when the learner releases the microphone button: press-and-hold). `cancel()` aborts without
+callbacks, e.g. when leaving the screen. A press shorter than the model preparation, or a quick
+tap that never recorded speech, ends silently. All callbacks are delivered on the main thread;
+if `RECORD_AUDIO` was revoked, `onError` receives a Russian message instead of crashing.
+
+### `AsrEngine` — lower-level API
 
 ```kotlin
 data class VoiceResult(
@@ -56,74 +80,107 @@ data class VoiceResult(
 
 object AsrEngine {
     fun isAvailable(context: Context): Boolean
-    suspend fun transcribe(
+    suspend fun prewarm(context: Context)
+
+    // Live session used by the launcher: feed audio while recording, get partial text.
+    suspend fun startLiveSession(
         context: Context,
-        wavFile: File,
-        keyterms: List<String> = emptyList(),
-    ): VoiceResult
-    suspend fun transcribeWav(...): VoiceResult   // alias, same behavior
+        keyterms: List<String>,
+        onPartialText: (String) -> Unit,
+    ): LiveSession
+    class LiveSession {
+        val speechHeard: Boolean      // the model's VAD heard something
+        val finishedLines: Int        // completed transcript lines (one utterance = one line)
+        val partialText: String
+        fun addAudio(samples: FloatArray, sampleRate: Int)
+        fun finish(audioDurationSeconds: Float, sampleRate: Int): VoiceResult
+        fun abort()
+    }
+
+    // One-shot WAV transcription (tests, imports, callers that already have a file).
+    suspend fun transcribe(context: Context, wavFile: File, keyterms: List<String> = emptyList()): VoiceResult
+    suspend fun transcribeWav(...): VoiceResult   // alias
     suspend fun close()
 }
 ```
 
-`transcribe` and `close` are `suspend` and do all blocking work on `Dispatchers.IO`; they are safe
-to call from a Compose coroutine. Transcriptions are serialized internally, so two cards cannot
-corrupt the native state.
+All methods are `suspend` (or run on the caller's recording thread) and do blocking native work on
+`Dispatchers.IO`. Native access is serialized: a live session holds the engine until `finish()` or
+`abort()`, so a batch `transcribe` cannot corrupt it.
 
 `isAvailable` is cheap and cached. It returns `false` on a device whose ABI has no Moonshine native
 library (32-bit x86) or if the model assets are missing from the build. Use it to hide the
 microphone button gracefully.
 
-#### Streaming decoder
+#### Streaming decoder and key-term bias
 
-The bundled model is a **streaming** architecture. `transcribe` therefore drives the SDK's
-streaming API rather than the one-shot helper:
+The bundled model is a **streaming** architecture, driven through the SDK's streaming API:
 
 1. `Transcriber.setKeyterms(list)` — bias toward the expected answer.
 2. `Transcriber.start()` — reset the default stream and its transcript.
-3. `Transcriber.addAudio(floatArray, sampleRate)` — feed the decoded WAV in 100 ms chunks
-   (~1600 samples at 16 kHz); Moonshine runs its own VAD and emits interim line events.
+3. `Transcriber.addAudio(floatArray, sampleRate)` on every 20 ms microphone chunk. Moonshine runs
+   its own VAD and emits interim line events as decode passes become due (every 0.25 s in a live
+   session).
 4. `Transcriber.stop()` — force the final decode of the trailing segment.
 5. A `java.util.function.Consumer<TranscriptEvent>` added with `addListener(...)` collects
-   `LineStarted` / `LineUpdated` / `LineTextChanged` / `LineCompleted` text per line id; lines
-   are joined in start-time order and whitespace-normalized.
+   `LineStarted` / `LineUpdated` / `LineTextChanged` / `LineCompleted` text per line id; lines are
+   joined in start-time order and whitespace-normalized, and the changed text is passed to the UI
+   for the live field.
 
-If the first pass returns no text, `transcribe` retries once with 200 ms chunks and a 0.45 s
-update interval. Only if both streaming passes are empty does it try the batch
-`transcribeWithoutStreaming(...)` helper as a last resort (some native builds differ); if that
-fails too, the error message reports duration, sample rate and whether the failure was an
-exception or an empty transcript. The model is loaded with `vad_threshold=0.35` (default 0.5)
-so quiet card answers still produce a speech segment.
+The model is loaded with `vad_threshold=0.35` (default 0.5) so quiet answers still produce a
+speech segment, and with `keyterm_boost=8.0` instead of the default 2.0. The stronger boost is
+required because the cards ask for one word in isolation: "know" and "no" (or "write" and
+"right") are acoustically identical, and only the bias can pick the expected spelling. Probes with
+unrelated speech and prose show that the boost does not force the expected word into other audio.
+
+`transcribe` (the WAV path) additionally retries once with 200 ms chunks and a 0.45 s update
+interval; only if both streaming passes are empty does it try the batch
+`transcribeWithoutStreaming(...)` helper as a last resort. If that fails too, the error message
+reports duration, sample rate and whether the failure was an exception or an empty transcript.
 
 ### UI call
 
 ```kotlin
-val expected = question.answer.orEmpty()          // e.g. "above"
 val launcher = remember { MoonshineVoiceLauncher.create(context) }
-
 if (launcher.isAvailable) {
     launcher.startListening(
-        keyterms = listOf(expected),
-        onResult = { transcript -> checkAnswer(transcript) },   // AnswerChecker.normalize(...)
+        keyterms = listOf(card.word.lemma) + card.word.forms,
+        onState = { state -> voiceState = state },
+        onPartial = { text -> liveText = text },      // shown in the answer field
+        onResult = { transcript -> checkAnswer(transcript) },
         onError = { message -> showError(message) },
     )
 }
-// when leaving the screen or tapping the mic again: launcher.cancel()
+// holding the mic button: startListening() on press, stopListening() on release
+// leaving the screen: launcher.cancel()
 ```
 
-The same flow through the lower-level API:
+`VocabularyAnswer.checkSpoken` is deliberately more forgiving than the written checker: it accepts
+homophones ("no" for "know"), repeated or filler-wrapped answers ("above above", "it is above") and
+one small recognition slip on longer words.
 
-```kotlin
-val result = AsrEngine.transcribe(context, wavFile, keyterms = listOf(expected))
-if (result.isSuccess) checkAnswer(result.text!!) else showError(result.error)
-```
+### End of speech (endpointing)
 
+`SpeechEndpointer` receives 20 ms RMS frames while recording and decides when the answer is over.
+Thresholds are **relative**, not fixed dBFS values:
+
+* the noise floor is the median of the last second of smoothed levels (capped at 0.2 so very loud
+  rooms cannot push the threshold out of reach);
+* speech starts after three consecutive frames above `max(0.006, 2.5 x noiseFloor)`;
+* speech ends after 0.9 s below `max(0.006, 2.2 x noiseFloor, 0.2 x loudestLevel)`;
+* no speech at all ends the attempt after 6 s, and the hard cap is 10 s.
+
+This matters on real hardware: a phone microphone always has a noise floor (and voice-recognition
+sources often amplify it with AGC), so the old fixed `0.008` threshold never fired in a normally
+noisy room. The recorder then ran until the 10 s cap, which is why every spoken answer took about
+ten seconds to be counted. The median/noise-relative thresholds plus the recognizer's own
+line-completion signal end the recording roughly one second after the last word.
 
 ### Recording requirements
 
-`MoonshineVoiceLauncher` handles recording; the constraints below matter if you build a WAV
-yourself. Record with `AudioRecord` (not `MediaRecorder`, which cannot produce WAV) and write a
-standard RIFF/WAVE file:
+`MoonshineVoiceLauncher` handles the microphone and feeds the recognizer directly; the constraints
+below matter if you go through the WAV API (`AsrEngine.transcribe`). Record with `AudioRecord`
+(not `MediaRecorder`, which cannot produce WAV) and write a standard RIFF/WAVE file:
 
 | Property | Recommendation | Accepted by the decoder |
 | --- | --- | --- |
@@ -228,8 +285,8 @@ the upstream licence notices with the source distribution.
   signatures). The unused model-download path (`androidx.work` / OkHttp) is excluded in
   `app/build.gradle.kts`, so WorkManager's boot/foreground-service permissions and
   components are not merged into the app.
-* **Measured `debug` APK: 114,521,364 bytes (109.2 MiB)** at
-  `app/build/outputs/apk/debug/app-debug.apk`; **release APK: 103,053,545 bytes (98.3 MiB)** at
+* **Measured `debug` APK: 107,458,694 bytes (102.5 MiB)** at
+  `app/build/outputs/apk/debug/app-debug.apk`; **release APK: 103,069,929 bytes (98.3 MiB)** at
   `app/build/outputs/apk/release/app-release.apk` (same assets, minify disabled; the debug
   variant also carries Compose UI tooling).
 
@@ -241,24 +298,32 @@ set.
 ## Verification performed
 
 * `./scripts/gradle.sh :app:testDebugUnitTest` — all JVM tests pass, including
-  `AsrModelAssetsTest`, which pins the bundled asset sizes and the SDK-compatible encoder
-  SHA-256 (the guard for the 3.8.0 regression described above).
+  `SpeechEndpointerTest` (8 cases: quiet room, noisy room, quiet speaker, noise only, hard cap,
+  click rejection), `AsrModelAssetsTest` (asset sizes + SDK-compatible encoder SHA-256) and
+  `VocabularyAnswerTest` (homophone, filler and repeat tolerance for spoken answers).
 * `./scripts/gradle.sh :app:connectedDebugAndroidTest` on an Android 10 (API 29) `arm64-v8a`
-  emulator — **runtime transcription verified on-device**:
-  * `AsrEngineInstrumentedTest` — model extraction (43 MiB), native load and streaming decode
-    of a spoken sentence produced `"It was the best of times, it was the worst of times."`;
-    a single spoken word (`"above"`, key term `above`) produced `"above."`; `isAvailable()` is
-    true and `transcribe` returns success/failure results instead of throwing.
-  * `MoonshineVoiceLauncherInstrumentedTest` — the launcher opens `AudioRecord`, records, writes
-    the WAV and reports exactly one main-thread callback. On the silent CI emulator microphone
-    the verdict is either the "Речь не распознана" message or a one-word hallucination from the
-    silence; either way the record → WAV → ASR chain ran end to end without the generic
-    "Не удалось записать ответ" error. (The real microphone can only be exercised on hardware.)
-  * With the `quantized_26_11_07` encoder the same tests failed with
+  emulator — **runtime transcription and live streaming verified on-device**:
+  * `AsrEngineInstrumentedTest` — model extraction (43 MiB), native load and streaming decode of a
+    spoken sentence produced `"It was the best of times, it was the worst of times."`; a single
+    spoken word (`"above"`, key term `above`) produced `"above."`; the same word through the
+    **live session** produced partials
+    (`"It was"`, `"It was the best."`, … `"It was the best of times, it was the worst of times."`)
+    and the final transcript; a cleanly spoken `"know"` — acoustically identical to `"no"` — is
+    spelled `"know"` thanks to the key-term bias.
+  * `MoonshineVoiceLauncherInstrumentedTest` — the launcher opens `AudioRecord`, streams audio
+    into the recognizer and reports exactly one main-thread callback. On the silent CI emulator
+    microphone it ends with "Не слышу вас" in under 9 s (the old implementation always burned the
+    10 s recording cap), never misreporting the recognizer's silence hallucination as an answer.
+  * End-to-end through the real cards UI on the emulator with audio injected into the emulator
+    microphone (gRPC `injectAudio`): holding 🎤 with a noisy recording (`"know"`, room-noise floor
+    well above the old fixed threshold) stopped the recording 0.9 s after the word, marked the
+    card "≈ Почти" for the homophone transcript `"No."`, and the whole press-to-verdict was about
+    3 s. The previous 3.8.1 build needed **11 s** for the same recording.
+  * With the `quantized_26_11_07` encoder the same engine tests failed with
     `Failed to encode: Missing Input: cache`; after switching to `quantized_26_11_02` they pass.
 * Released APK check: `IlTa-v3.8.0-release.apk` bundles the incompatible encoder
-  (SHA-256 `1d54417b…`), `IlTa-v3.8.1-release.apk` bundles the pinned one (`617e403b…`). Installing
-  3.8.1 over 3.8.0 keeps app data and re-extracts the model on the first voice answer
+  (SHA-256 `1d54417b…`); the 3.8.1 release bundles the pinned one (`617e403b…`). Installing a newer
+  build over an older one keeps app data and re-extracts the model on the first voice answer
   (the extraction marker changed), after which the streaming decode runs without ONNX errors.
 * `./scripts/gradle.sh :app:assembleDebug` — success. APK contains all 8 model assets under
   `assets/moonshine/tiny-streaming-en/`.
@@ -270,9 +335,9 @@ set.
   libraries are aligned to `0x4000`), so Android 15 16 KB-page devices are supported.
 * A throwaway JVM unit test exercised `WavDecoder` (PCM16 mono, stereo mix-down, float32, extra
   `JUNK` chunk, non-WAV rejection): 5/5 passed.
-* The microphone itself can only be exercised on real hardware; the emulator returns silence.
-  Recording quality (AGC/noise suppression of `VOICE_RECOGNITION`) and the 1.2 s silence
-  auto-stop therefore remain verified structurally plus by the silent-mic end-to-end test.
+* The microphone itself can only be exercised on real hardware; the emulator microphone was fed
+  with a recorded/ synthesized WAV via its gRPC API. Real-device AGC/noise behaviour and the
+  `VOICE_RECOGNITION` source still deserve a hardware check.
 
 ## Caveats
 
@@ -287,12 +352,20 @@ set.
 * `VoiceResult.error` is user-facing Russian with a short diagnostic parenthetical: recording
   duration, sample rate, and whether the transcript was empty or the engine raised an error.
   The full exception/stack is logged under the `AsrEngine` logcat tag.
-* `MoonshineVoiceLauncher` is stateless between sessions and holds a process-wide coroutine
-  scope; call `cancel()` when leaving the cards screen. It does not request the permission
-  itself — the cards UI keeps its existing `RECORD_AUDIO` request.
-* The first streaming pass is 0.1 s chunks; if it is empty, a 0.2 s-chunk pass runs before the
-  legacy batch fallback. This costs a couple of seconds only when recognition fails.
+* `MoonshineVoiceLauncher` holds a process-wide coroutine scope; call `cancel()` when leaving the
+  cards screen (the cards screen does this in `DisposableEffect`). It does not request the
+  permission itself — the cards UI owns the `RECORD_AUDIO` request.
+* The model is loaded once per process with `vad_threshold=0.35` and `keyterm_boost=8.0`; key
+  terms themselves are replaced for every card. A future SDK/model upgrade should re-check both
+  values — the bias strength is model-specific.
+* Energy-based endpointing assumes the answer is a short utterance. If a learner speaks
+  continuously without a pause, the 10 s cap still ends the recording; if they speak very quietly
+  in a loud room, the attempt may end with "Не слышу" and they retry.
+* Homophone tolerance in `VocabularyAnswer.checkSpoken` is a curated list, not a pronunciation
+  dictionary: it covers common English homophones used in the word pack, so an unusual ASR
+  spelling of a rare word can still be marked wrong.
 * Minification is currently disabled (`isMinifyEnabled = false`). If R8 is enabled later, keep
   `ai.moonshine.voice.**` (JNI callbacks and native method names) or ASR will fail at link time.
-* On a device where the mic is already in use, `AudioRecord` initialization or `read` fails and
-  the UI receives the Russian "Не удалось записать ответ" message.
+* On a device where the mic is already in use, `AudioRecord` initialization or `read` fails; all
+  source/rate fallbacks are tried first, then the UI receives the Russian "Не удалось записать
+  ответ" message.

@@ -51,8 +51,9 @@ object VocabularyAnswer {
     }
 
     /**
-     * Voice answers come from ASR, so one wrong/extra character is tolerated more often than for
-     * typing. [transcript] is the raw recognizer output.
+     * Voice answers come from ASR, so they get more slack than typing: the transcript can add
+     * fillers or repeat the word ("above above"), the recognizer can pick a homophone
+     * ("know" -> "no") or make a small slip. [transcript] is the raw recognizer output.
      */
     fun checkSpoken(word: VocabularyWord, transcript: String): Result {
         val normalizedInput = normalize(transcript)
@@ -61,11 +62,35 @@ object VocabularyAnswer {
         if (normalizedInput == headword) {
             return Result(correct = true, almost = false, exactSpelling = true, matchedForm = word.lemma)
         }
-        val matchedForm = word.formsOrLemma.firstOrNull { normalize(it) == normalizedInput }
+        val forms = word.formsOrLemma.map { normalize(it) }.filter { it.isNotEmpty() }.distinct()
+        val matchedForm = forms.firstOrNull { it == normalizedInput }
         if (matchedForm != null) {
             return Result(correct = true, almost = false, exactSpelling = false, matchedForm = matchedForm)
         }
-        if (isNearMiss(normalizedInput, headword, tolerance = spokenTolerance(headword.length))) {
+
+        // Recognizers often wrap a short answer in extra words or repeat it. Accept the expected
+        // word when it appears as a whole token of the transcript.
+        val tokens = normalizedInput.split(' ').filter { it.isNotEmpty() }
+        if (tokens.any { it == headword }) {
+            return Result(correct = true, almost = false, exactSpelling = false, matchedForm = word.lemma)
+        }
+        val tokenForm = tokens.firstOrNull { token -> forms.any { it == token } }
+        if (tokenForm != null) {
+            return Result(correct = true, almost = false, exactSpelling = false, matchedForm = tokenForm)
+        }
+
+        // Words that sound identical cannot be told apart by the acoustic model. Accept the
+        // usual homophone spellings of the expected answer.
+        val homophones = HOMOPHONES[headword].orEmpty() + forms.flatMap { HOMOPHONES[it].orEmpty() }
+        if (homophones.isNotEmpty() && tokens.any { it in homophones }) {
+            return Result(correct = true, almost = true, exactSpelling = false, matchedForm = null)
+        }
+
+        val tolerance = spokenTolerance(headword.length)
+        if (isNearMiss(normalizedInput, headword, tolerance)) {
+            return Result(correct = true, almost = true, exactSpelling = false, matchedForm = null)
+        }
+        if (tokens.any { isNearMiss(it, headword, tolerance) }) {
             return Result(correct = true, almost = true, exactSpelling = false, matchedForm = null)
         }
         return Result.WRONG
@@ -111,5 +136,105 @@ object VocabularyAnswer {
         length >= 7 -> 2
         length >= 4 -> 1
         else -> 0
+    }
+
+    /**
+     * Common English homophones (normalized, lowercase). Only used for spoken answers: they are
+     * indistinguishable acoustically, so a recognizer is allowed to return any spelling of the
+     * expected pronunciation.
+     */
+    private val HOMOPHONES: Map<String, Set<String>> = buildMap {
+        fun group(vararg words: String) {
+            val set = words.toSet()
+            for (word in words) put(word, set - word)
+        }
+        group("know", "no")
+        group("new", "knew", "gnu")
+        group("right", "write", "wright")
+        group("hear", "here")
+        group("see", "sea")
+        group("two", "to", "too")
+        group("meet", "meat")
+        group("week", "weak")
+        group("whole", "hole")
+        group("wait", "weight")
+        group("four", "for")
+        group("one", "won")
+        group("son", "sun")
+        group("way", "weigh")
+        group("buy", "by", "bye")
+        group("blue", "blew")
+        group("red", "read")
+        group("road", "rode")
+        group("wear", "where", "ware")
+        group("break", "brake")
+        group("fair", "fare")
+        group("flower", "flour")
+        group("hair", "hare")
+        group("pair", "pear")
+        group("plain", "plane")
+        group("threw", "through")
+        group("weather", "whether")
+        group("wood", "would")
+        group("board", "bored")
+        group("cell", "sell")
+        group("dear", "deer")
+        group("die", "dye")
+        group("great", "grate")
+        group("heal", "heel")
+        group("knight", "night")
+        group("mail", "male")
+        group("peace", "piece")
+        group("rain", "reign")
+        group("sail", "sale")
+        group("scene", "seen")
+        group("sole", "soul")
+        group("stair", "stare")
+        group("steal", "steel")
+        group("tail", "tale")
+        group("toe", "tow")
+        group("waist", "waste")
+        group("passed", "past")
+        group("allowed", "aloud")
+        group("which", "witch")
+        group("not", "knot")
+        group("in", "inn")
+        group("our", "hour")
+        group("oar", "or", "ore")
+        group("ate", "eight")
+        group("ball", "bawl")
+        group("be", "bee")
+        group("beat", "beet")
+        group("berry", "bury")
+        group("bread", "bred")
+        group("ceiling", "sealing")
+        group("check", "cheque")
+        group("earn", "urn")
+        group("flew", "flu", "flue")
+        group("groan", "grown")
+        group("hall", "haul")
+        group("idle", "idol")
+        group("lesson", "lessen")
+        group("loan", "lone")
+        group("made", "maid")
+        group("mind", "mined")
+        group("morning", "mourning")
+        group("none", "nun")
+        group("principal", "principle")
+        group("profit", "prophet")
+        group("real", "reel")
+        group("role", "roll")
+        group("root", "route")
+        group("sight", "site", "cite")
+        group("some", "sum")
+        group("stationary", "stationery")
+        group("straight", "strait")
+        group("throne", "thrown")
+        group("tide", "tied")
+        group("vain", "vein")
+        group("vary", "very")
+        group("wail", "whale")
+        group("warn", "worn")
+        group("wave", "waive")
     }
 }

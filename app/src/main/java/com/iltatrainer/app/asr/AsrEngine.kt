@@ -78,6 +78,9 @@ object AsrEngine {
     private const val MODEL_VERSION = "tiny-streaming-en/quantized_26_11_02/v2"
 
     private const val MIN_AUDIO_SECONDS = 0.15f
+
+    /** Seconds between streaming decode passes while the learner is still speaking. */
+    private const val LIVE_UPDATE_INTERVAL_SECONDS = 0.25
     private const val EXTRACTION_MARGIN_BYTES = 4L * 1024L * 1024L
 
     /**
@@ -86,6 +89,9 @@ object AsrEngine {
      */
     private val TRANSCRIBER_OPTIONS = listOf(
         TranscriberOption("vad_threshold", "0.35"),
+        // The cards ask for one expected word, so the built-in key-term bias can be strong:
+        // without it short answers are often decoded as a homophone ("know" -> "no").
+        TranscriberOption("keyterm_boost", "8.0"),
     )
 
     /**
@@ -164,9 +170,10 @@ object AsrEngine {
             phase = "recognize"
             val coroutineContext = currentCoroutineContext()
 
-            transcribeMutex.withLock {
+            transcribeMutex.lock()
+            try {
                 if (!engine.isLoaded) {
-                    return@withLock VoiceResult(null, "Распознавание речи остановлено")
+                    return@withContext VoiceResult(null, "Распознавание речи остановлено")
                 }
                 engine.setKeyterms(sanitizeKeyterms(keyterms))
 
@@ -183,7 +190,7 @@ object AsrEngine {
                     coroutineContext = coroutineContext,
                 )
                 if (streaming.text.isNotBlank()) {
-                    return@withLock VoiceResult(streaming.text)
+                    return@withContext VoiceResult(streaming.text)
                 }
                 Log.w(TAG, "Streaming pass 1 produced no text (${streaming.error ?: "empty"})")
 
@@ -195,13 +202,13 @@ object AsrEngine {
                     coroutineContext = coroutineContext,
                 )
                 if (retry.text.isNotBlank()) {
-                    return@withLock VoiceResult(retry.text)
+                    return@withContext VoiceResult(retry.text)
                 }
                 Log.w(TAG, "Streaming pass 2 produced no text (${retry.error ?: "empty"})")
 
                 val batch = runBatchAttempt(engine, audio)
                 if (batch.text.isNotBlank()) {
-                    return@withLock VoiceResult(batch.text)
+                    return@withContext VoiceResult(batch.text)
                 }
 
                 // The batch fallback is optional and known to differ across native builds;
@@ -212,7 +219,9 @@ object AsrEngine {
                     "ASR empty: duration=${audio.durationSeconds}s rate=${audio.sampleRate}Hz " +
                         "errors=${streaming.error ?: retry.error ?: batch.error ?: "none"}",
                 )
-                VoiceResult(null, diagnosticMessage(audio, hadError))
+                VoiceResult(null, diagnosticMessage(audio.durationSeconds, audio.sampleRate, hadError))
+            } finally {
+                transcribeMutex.unlock()
             }
         } catch (e: CancellationException) {
             throw e
@@ -242,6 +251,140 @@ object AsrEngine {
         wavFile: File,
         keyterms: List<String> = emptyList(),
     ): VoiceResult = transcribe(context, wavFile, keyterms)
+
+    /**
+     * Loads (and extracts on first use) the model ahead of time so the first microphone press
+     * does not have to wait for the 43 MiB extraction and the native load. Failures are ignored
+     * here; [transcribe] and [startLiveSession] report them to the UI.
+     */
+    suspend fun prewarm(context: Context) {
+        withContext(Dispatchers.IO) {
+            try {
+                ensureLoaded(context.applicationContext)
+            } catch (e: Exception) {
+                Log.w(TAG, "Model prewarm failed", e)
+            }
+        }
+    }
+
+    /**
+     * Starts a live transcription session fed by the microphone.
+     *
+     * The caller pushes 20-100 ms chunks with [LiveSession.addAudio] while the learner speaks,
+     * receives partial transcripts through [onPartialText] (a few times per second, so the UI
+     * can show the words as they are recognized), and must finish the session with
+     * [LiveSession.finish] or [LiveSession.abort] — the native engine stays locked for the whole
+     * session so batch transcription cannot run at the same time.
+     */
+    suspend fun startLiveSession(
+        context: Context,
+        keyterms: List<String>,
+        onPartialText: (String) -> Unit,
+    ): LiveSession = withContext(Dispatchers.IO) {
+        val engine = ensureLoaded(context.applicationContext)
+        transcribeMutex.lock()
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!engine.isLoaded) throw AsrException("Распознавание речи остановлено")
+            engine.setKeyterms(sanitizeKeyterms(keyterms))
+            engine.setUpdateInterval(LIVE_UPDATE_INTERVAL_SECONDS)
+            val collector = StreamingTranscriptCollector(onTextChanged = onPartialText)
+            engine.addListener(collector)
+            try {
+                engine.start()
+            } catch (t: Throwable) {
+                engine.removeListener(collector)
+                throw t
+            }
+            LiveSession(engine, collector) { transcribeMutex.unlock() }
+        } catch (t: Throwable) {
+            transcribeMutex.unlock()
+            throw t
+        }
+    }
+
+    /**
+     * One live transcription session. All methods must be called from a single thread; [finish]
+     * and [abort] are idempotent and always release the engine.
+     */
+    class LiveSession internal constructor(
+        private val engine: Transcriber,
+        private val collector: StreamingTranscriptCollector,
+        private val releaseLock: () -> Unit,
+    ) {
+        private val closeGuard = Any()
+        private var closed = false
+
+        @Volatile
+        private var failure: Throwable? = null
+
+        /** True when the model's VAD has already heard something in this session. */
+        val speechHeard: Boolean get() = collector.speechHeard
+
+        /** Number of finished transcript lines (one spoken utterance = one line). */
+        val finishedLines: Int get() = collector.completedLines
+
+        /** Best transcript so far, partial while the learner is still speaking. */
+        val partialText: String get() = collector.text()
+
+        /** Feeds microphone audio. Streaming decode errors are recorded and reported by [finish]. */
+        fun addAudio(samples: FloatArray, sampleRate: Int) {
+            if (samples.isEmpty() || closed) return
+            try {
+                engine.addAudio(samples, sampleRate)
+            } catch (t: Throwable) {
+                failure = t
+                Log.w(TAG, "Live ASR pass failed", t)
+            }
+        }
+
+        /**
+         * Stops the stream, forces the final decode and returns the recognized answer.
+         * [audioDurationSeconds]/[sampleRate] are only used for the diagnostic message.
+         */
+        fun finish(audioDurationSeconds: Float, sampleRate: Int): VoiceResult {
+            if (!close()) return VoiceResult(null, "Распознавание отменено")
+            var stopError: Throwable? = null
+            try {
+                engine.stop()
+            } catch (t: Throwable) {
+                stopError = t
+                Log.w(TAG, "Stopping the live ASR stream failed", t)
+            }
+            val text = collector.text()
+            val error = failure ?: stopError ?: collector.error
+            releaseNativeResources()
+            return when {
+                text.isNotBlank() -> VoiceResult(text)
+                error != null -> {
+                    Log.w(TAG, "Live ASR produced no text: ${error.message}")
+                    VoiceResult(null, "Не удалось распознать речь (ошибка движка). Попробуйте ещё раз.")
+                }
+                else -> VoiceResult(null, diagnosticMessage(audioDurationSeconds, sampleRate, hadError = false))
+            }
+        }
+
+        /** Stops the stream and discards the result. No further callbacks are delivered. */
+        fun abort() {
+            if (!close()) return
+            runCatching { engine.stop() }
+            releaseNativeResources()
+        }
+
+        private fun close(): Boolean = synchronized(closeGuard) {
+            if (closed) {
+                false
+            } else {
+                closed = true
+                true
+            }
+        }
+
+        private fun releaseNativeResources() {
+            runCatching { engine.removeListener(collector) }
+            runCatching { releaseLock() }
+        }
+    }
 
     /**
      * One streaming transcription attempt: start the stream, feed the whole recording in
@@ -312,12 +455,15 @@ object AsrEngine {
             .trim()
     }
 
-    private fun diagnosticMessage(audio: WavDecoder.Audio, hadError: Boolean): String {
-        val seconds = String.format(Locale.US, "%.1f", audio.durationSeconds)
-        val rate = if (audio.sampleRate % 1000 == 0) {
-            "${audio.sampleRate / 1000} кГц"
+    private fun diagnosticMessage(audio: WavDecoder.Audio, hadError: Boolean): String =
+        diagnosticMessage(audio.durationSeconds, audio.sampleRate, hadError)
+
+    private fun diagnosticMessage(durationSeconds: Float, sampleRate: Int, hadError: Boolean): String {
+        val seconds = String.format(Locale.US, "%.1f", durationSeconds)
+        val rate = if (sampleRate % 1000 == 0) {
+            "${sampleRate / 1000} кГц"
         } else {
-            String.format(Locale.US, "%.1f кГц", audio.sampleRate / 1000.0)
+            String.format(Locale.US, "%.1f кГц", sampleRate / 1000.0)
         }
         return if (hadError) {
             "Не удалось распознать речь (запись $seconds с, $rate; ошибка движка). Попробуйте ещё раз."
@@ -331,27 +477,59 @@ object AsrEngine {
     /**
      * Collects the latest text per transcript line from [TranscriptEvent]s. Lines are joined
      * in start-time order; a later empty update never erases text that was already emitted.
+     * [onTextChanged] is called (from the audio thread) whenever the collected text changes,
+     * which is what makes the live partial transcript possible.
      */
-    private class StreamingTranscriptCollector : Consumer<TranscriptEvent> {
+    internal class StreamingTranscriptCollector(
+        private val onTextChanged: ((String) -> Unit)? = null,
+    ) : Consumer<TranscriptEvent> {
 
         private data class Line(val text: String, val startTime: Float)
 
         private val lines = LinkedHashMap<Long, Line>()
+        private var lastNotifiedText = ""
 
         @Volatile
         var error: Throwable? = null
             private set
 
+        /** True once the recognizer emitted any line, i.e. its VAD heard speech. */
+        @Volatile
+        var speechHeard: Boolean = false
+            private set
+
+        /** Number of finished transcript lines (one spoken utterance = one line). */
+        @Volatile
+        var completedLines: Int = 0
+            private set
+
         @Synchronized
         override fun accept(event: TranscriptEvent) {
             when (event) {
-                is TranscriptEvent.LineStarted -> record(event.line)
-                is TranscriptEvent.LineUpdated -> record(event.line)
-                is TranscriptEvent.LineTextChanged -> record(event.line)
-                is TranscriptEvent.LineCompleted -> record(event.line)
-                is TranscriptEvent.Error -> error = event.cause
-                else -> Unit
+                is TranscriptEvent.LineStarted -> {
+                    speechHeard = true
+                    record(event.line)
+                }
+                is TranscriptEvent.LineUpdated -> {
+                    speechHeard = true
+                    record(event.line)
+                }
+                is TranscriptEvent.LineTextChanged -> {
+                    speechHeard = true
+                    record(event.line)
+                }
+                is TranscriptEvent.LineCompleted -> {
+                    speechHeard = true
+                    completedLines += 1
+                    record(event.line)
+                }
+                is TranscriptEvent.Error -> {
+                    error = event.cause
+                    return
+                }
+                else -> return
             }
+            notifyIfTextChanged()
         }
 
         @Synchronized
@@ -362,6 +540,16 @@ object AsrEngine {
                 text = incoming.ifEmpty { previous?.text.orEmpty() },
                 startTime = line.startTime,
             )
+        }
+
+        @Synchronized
+        private fun notifyIfTextChanged() {
+            val callback = onTextChanged ?: return
+            val current = text()
+            if (current != lastNotifiedText) {
+                lastNotifiedText = current
+                callback(current)
+            }
         }
 
         @Synchronized
@@ -534,5 +722,8 @@ object AsrEngine {
     }
 
     /** Internal failure with a message that is safe to show to the user. */
-    private class AsrException(message: String) : Exception(message)
+    internal class AsrException(message: String) : Exception(message) {
+        /** The message is written for the learner, so the UI can show it as-is. */
+        val userMessage: String get() = message ?: "Офлайн-распознавание недоступно"
+    }
 }

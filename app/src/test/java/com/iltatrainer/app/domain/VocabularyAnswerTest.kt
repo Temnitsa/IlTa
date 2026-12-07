@@ -72,6 +72,37 @@ class VocabularyAnswerTest {
     }
 
     @Test
+    fun `spoken answer accepts the acoustic homophone of the expected word`() {
+        val know = VocabularyWord(id = "know", lemma = "know", forms = listOf("know", "knew", "known", "knows"))
+        val result = VocabularyAnswer.checkSpoken(know, "No.")
+        assertTrue("'no' is how 'know' sounds", result.correct)
+        assertFalse(result.exactSpelling)
+    }
+
+    @Test
+    fun `written answers do not allow homophones`() {
+        val know = VocabularyWord(id = "know", lemma = "know", forms = listOf("know", "knew", "known", "knows"))
+        assertFalse(VocabularyAnswer.checkWritten(know, "no").correct)
+    }
+
+    @Test
+    fun `spoken answer tolerates recognizer fillers and repeated words`() {
+        val above = VocabularyWord(id = "above", lemma = "above", forms = listOf("above"))
+        assertTrue(VocabularyAnswer.checkSpoken(above, "above above.").correct)
+        assertTrue(VocabularyAnswer.checkSpoken(above, "it is above").correct)
+        assertTrue(VocabularyAnswer.checkSpoken(above, "Above!").correct)
+        assertFalse(VocabularyAnswer.checkSpoken(above, "below").correct)
+    }
+
+    @Test
+    fun `accepted spoken inflected forms are reported`() {
+        val know = VocabularyWord(id = "know", lemma = "know", forms = listOf("know", "knew", "known"))
+        val result = VocabularyAnswer.checkSpoken(know, "knew")
+        assertTrue(result.correct)
+        assertEquals("knew", result.matchedForm)
+    }
+
+    @Test
     fun `levenshtein distance is correct for small examples`() {
         assertEquals(0, VocabularyAnswer.levenshtein("time", "time"))
         assertEquals(1, VocabularyAnswer.levenshtein("time", "times"))
