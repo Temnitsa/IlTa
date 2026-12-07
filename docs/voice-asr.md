@@ -256,6 +256,10 @@ set.
     "Не удалось записать ответ" error. (The real microphone can only be exercised on hardware.)
   * With the `quantized_26_11_07` encoder the same tests failed with
     `Failed to encode: Missing Input: cache`; after switching to `quantized_26_11_02` they pass.
+* Released APK check: `IlTa-v3.8.0-release.apk` bundles the incompatible encoder
+  (SHA-256 `1d54417b…`), `IlTa-v3.8.1-release.apk` bundles the pinned one (`617e403b…`). Installing
+  3.8.1 over 3.8.0 keeps app data and re-extracts the model on the first voice answer
+  (the extraction marker changed), after which the streaming decode runs without ONNX errors.
 * `./scripts/gradle.sh :app:assembleDebug` — success. APK contains all 8 model assets under
   `assets/moonshine/tiny-streaming-en/`.
 * `./scripts/gradle.sh :app:assembleRelease` — success, including `lintVitalRelease`. Release APK
