@@ -5,10 +5,10 @@
 с интервальным повторением и офлайн-распознаванием речи.
 
 > **GitHub:** [github.com/Temnitsa/IlTa](https://github.com/Temnitsa/IlTa) ·
-> **Готовый APK:** [IlTa 3.8.2](https://github.com/Temnitsa/IlTa/releases/latest) — 98,3 МБ, Android 8.0+,
-> release-подпись, package `com.iltatrainer.app`, versionCode 26.
-> SHA-256: `2d6959cdd93d3bb005a528eb71ae6ce9ef49739ae4d250e01072b833007a586e`.
-> Установка: скачайте APK из Releases или `adb install -r IlTa-v3.8.2-release.apk`.
+> **Готовый APK:** [IlTa 3.8.3](https://github.com/Temnitsa/IlTa/releases/latest) — 98,3 МБ, Android 8.0+,
+> release-подпись, package `com.iltatrainer.app`, versionCode 27.
+> SHA-256: `35263fe8adaca42081bec88a97f6a2d9d4469d3d14023a241da1a449f1858967`.
+> Установка: скачайте APK из Releases или `adb install -r IlTa-v3.8.3-release.apk`.
 > Размер вырос из-за встроенной модели распознавания речи (~43 МБ).
 
 ## Возможности
@@ -263,6 +263,9 @@ scripts/gradle.sh :app:connectedDebugAndroidTest
   модель извлекается и загружается, промежуточный текст появляется во время речи, запись
   останавливается через ~0.9 с после последнего слова даже при шумном фоне (раньше — только по
   10-секундному лимиту), а омофонное «No.» засчитывается как «≈ Почти» для слова `know`.
+  В 3.8.3 отдельно проверено: ответ не теряется, если отпустить микрофон сразу после слова;
+  распознанный текст принимается и при тихом микрофоне (если распознаватель его услышал),
+  а при ошибке распознавания услышанное остаётся в поле ввода для ручной правки.
   Подробности — [docs/voice-asr.md](docs/voice-asr.md#verification-performed).
 
 ## Обновления

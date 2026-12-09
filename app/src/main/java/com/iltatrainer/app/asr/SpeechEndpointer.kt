@@ -29,7 +29,7 @@ internal class SpeechEndpointer(
     /** Minimum time between speech start and the silence stop (guards against clicks). */
     private val minSpeechMs: Long = 140L,
     /** Noise below this is treated as silence regardless of the relative threshold. */
-    private val absoluteFloor: Float = 0.006f,
+    private val absoluteFloor: Float = 0.0025f,
 ) {
 
     enum class StopReason {

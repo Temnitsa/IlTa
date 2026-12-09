@@ -66,6 +66,22 @@ class SpeechEndpointerTest {
         assertTrue("stopped too late at $stoppedAt", stoppedAt <= 89 + 50)
     }
 
+    /**
+     * Some phones capture voice at a very low level (aggressive AGC/noise processing), yet the
+     * recognizer still hears it. The old absolute 0.006 floor never triggered there, so a valid
+     * partial transcript was discarded when the microphone button was released.
+     */
+    @Test
+    fun veryQuietCaptureIsStillDetected() {
+        val random = Random(9)
+        val levels = frames(50, 0.0012f, random) +
+            frames(60, 0.0045f, random) +
+            frames(200, 0.0012f, random)
+        val (_, result) = run(SpeechEndpointer(), levels)
+        assertEquals(SpeechEndpointer.StopReason.SILENCE_AFTER_SPEECH, result.stopReason)
+        assertTrue(result.speechDetected)
+    }
+
     @Test
     fun quietSpeakerInAQuietRoomIsStillDetected() {
         val random = Random(3)

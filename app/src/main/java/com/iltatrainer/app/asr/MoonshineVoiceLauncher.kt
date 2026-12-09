@@ -181,6 +181,7 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
             val buffer = ShortArray(chunkSamples)
             val floats = FloatArray(chunkSamples)
             var totalSamples = 0L
+            var peakRms = 0f
             val wallStartMs = SystemClock.elapsedRealtime()
 
             val audio = active.recorder
@@ -213,13 +214,19 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
                 live.addAudio(if (read == floats.size) floats else floats.copyOf(read), active.sampleRate)
                 totalSamples += read
 
-                val decision = endpointer.addFrame(rootMeanSquare(buffer, read), frameMs)
+                val frameRms = rootMeanSquare(buffer, read)
+                if (frameRms > peakRms) peakRms = frameRms
+                val decision = endpointer.addFrame(frameRms, frameMs)
 
-                // The recognizer finishing a line means its VAD heard the end of the answer.
-                // Only trust it once the energy detector also heard speech: on pure silence
-                // (for example a muted or disconnected microphone) the tiny model can
-                // hallucinate a short word, and that must not become the learner's answer.
-                if (live.finishedLines > 0 && endpointer.speechHeard) {
+                // The recognizer saw text: either the energy detector agrees that there was
+                // speech, or (for quiet/aggressively processed microphones) at least some
+                // signal was captured. Real text on a digitally silent buffer is a model
+                // hallucination and must not become the learner's answer.
+                val speechEvident = endpointer.speechHeard ||
+                    (live.speechHeard && peakRms >= MIN_SIGNAL_RMS)
+
+                // A finished transcript line means the recognizer's VAD heard the utterance end.
+                if (live.finishedLines > 0 && speechEvident) {
                     stopReason = StopReason.MODEL_LINE_COMPLETED
                     break
                 }
@@ -229,7 +236,13 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
                         break
                     }
                     SpeechEndpointer.StopReason.NO_SPEECH -> {
-                        stopReason = StopReason.NO_SPEECH
+                        // The energy detector gave up, but the recognizer may still have heard
+                        // the (quiet) answer; finish instead of discarding it.
+                        if (live.speechHeard && peakRms >= MIN_SIGNAL_RMS) {
+                            stopReason = StopReason.MODEL_LINE_COMPLETED
+                        } else {
+                            stopReason = StopReason.NO_SPEECH
+                        }
                         break
                     }
                     SpeechEndpointer.StopReason.MAX_DURATION -> {
@@ -249,10 +262,16 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
             }
 
             val durationSeconds = totalSamples.toFloat() / active.sampleRate
-            // Only the energy detector decides whether anything was actually said: the
-            // recognizer can hallucinate a word on an empty buffer.
-            val speechHeard = endpointer.speechHeard
-            Log.i(TAG, "Voice session: duration=${durationSeconds}s speechHeard=$speechHeard modelHeard=${live.speechHeard} lines=${live.finishedLines} stop=$stopReason")
+            // Trust the transcript when the recognizer heard speech and the capture was not
+            // digitally silent. The energy detector alone is too strict for quiet microphones:
+            // it used to discard a valid partial transcript the learner could already see.
+            val speechHeard = endpointer.speechHeard ||
+                (live.speechHeard && peakRms >= MIN_SIGNAL_RMS)
+            Log.i(
+                TAG,
+                "Voice session: duration=${durationSeconds}s peakRms=$peakRms energyHeard=${endpointer.speechHeard} " +
+                    "modelHeard=${live.speechHeard} lines=${live.finishedLines} stop=$stopReason",
+            )
 
             if (released && !speechHeard && totalSamples < active.sampleRate / 3) {
                 // A quick tap-and-release without saying anything: stay silent instead of
@@ -263,7 +282,7 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
             }
 
             deliver { onState(VoiceInputState.RECOGNIZING) }
-            if (stopReason == StopReason.NO_SPEECH || !speechHeard) {
+            if (!speechHeard) {
                 // Do not ask the recognizer about pure silence: tiny models can hallucinate a
                 // short word on an empty buffer, and "Не слышу" is the honest answer here.
                 live.abort()
@@ -370,6 +389,13 @@ class MoonshineVoiceLauncher(context: Context) : VoiceAnswerLauncher {
 
         /** When the capture read never returns data, give up instead of spinning forever. */
         private const val MAX_WALL_CLOCK_MS = 12_000L
+
+        /**
+         * Minimum captured level that makes a recognizer transcript believable. Digital silence
+         * (a muted or disconnected microphone) stays below it, while even a quiet microphone is
+         * above it; the point is to accept quiet real answers the energy detector missed.
+         */
+        private const val MIN_SIGNAL_RMS = 0.0015f
 
         /** Preferred construction point for the cards UI. */
         fun create(context: Context): VoiceAnswerLauncher = MoonshineVoiceLauncher(context)

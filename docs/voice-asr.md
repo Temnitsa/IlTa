@@ -62,6 +62,13 @@ completes the transcript line. If nothing speech-like is heard, the attempt ends
 "Не слышу вас" instead of waiting for the 10 s cap. The energy-based endpointing is described in
 [End of speech](#end-of-speech-endpointing).
 
+The recognizer's transcript is the authority on whether an answer was spoken: if the model heard
+the expected word but the energy detector did not confirm it (quiet or aggressively processed
+microphones), the transcript is accepted as long as the captured signal is above digital
+silence. This prevents a valid answer from being discarded when the mic button is released.
+If recognizing still fails after the learner saw partial text, the partial transcript is kept in
+the answer field so it can be corrected by hand.
+
 `stopListening()` ends the recording and starts the final recognition (the cards screen calls it
 when the learner releases the microphone button: press-and-hold). `cancel()` aborts without
 callbacks, e.g. when leaving the screen. A press shorter than the model preparation, or a quick
@@ -321,6 +328,14 @@ set.
     3 s. The previous 3.8.1 build needed **11 s** for the same recording.
   * With the `quantized_26_11_07` encoder the same engine tests failed with
     `Failed to encode: Missing Input: cache`; after switching to `quantized_26_11_02` they pass.
+* 3.8.3 follow-up fixes (checked on the emulator with injected audio and through the real UI):
+  * releasing the microphone button right after a word keeps the answer: the transcript is
+    recognized and the card is marked, instead of the live text disappearing with a false
+    "Не слышу";
+  * a transcript the recognizer heard is accepted when the energy detector misses quiet capture
+    (guarded by digital-silence rejection, so a muted microphone still reports "Не слышу");
+  * the cards screen no longer shows an instructional hint line and uses a flat vector
+    microphone icon instead of the colour emoji.
 * Released APK check: `IlTa-v3.8.0-release.apk` bundles the incompatible encoder
   (SHA-256 `1d54417b…`); the 3.8.1 release bundles the pinned one (`617e403b…`). Installing a newer
   build over an older one keeps app data and re-extracts the model on the first voice answer

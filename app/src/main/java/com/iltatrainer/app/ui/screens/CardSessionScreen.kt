@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -66,6 +68,7 @@ import com.iltatrainer.app.domain.VocabularyAnswer
 import com.iltatrainer.app.domain.VocabularySrs
 import com.iltatrainer.app.ui.VoiceAnswerLauncher
 import com.iltatrainer.app.ui.VoiceInputState
+import com.iltatrainer.app.ui.components.VoiceIcons
 import com.iltatrainer.app.ui.components.rememberSpeaker
 import com.iltatrainer.app.ui.tr
 
@@ -160,8 +163,8 @@ fun CardSessionScreen(
         "Microphone access is required for voice answers.",
     )
     val micPermissionGranted = tr(
-        "Доступ к микрофону выдан. Удерживайте 🎤 и произнесите слово.",
-        "Microphone access granted. Hold 🎤 and say the word.",
+        "Доступ к микрофону выдан.",
+        "Microphone access granted.",
     )
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -196,6 +199,11 @@ fun CardSessionScreen(
                 )
             },
             onError = { message ->
+                // Keep what the recognizer already heard in the field instead of wiping it:
+                // the learner can correct the transcript manually and submit it.
+                if (liveText.isNotBlank() && input.isBlank()) {
+                    input = liveText
+                }
                 liveText = ""
                 voiceStatus = message
             },
@@ -338,32 +346,35 @@ fun CardSessionScreen(
                         contentColor = MaterialTheme.colorScheme.primary,
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = if (voiceState == VoiceInputState.LISTENING) "⏺" else "🎤",
-                                style = MaterialTheme.typography.titleLarge,
-                            )
+                            if (voiceState == VoiceInputState.LISTENING) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .background(MaterialTheme.colorScheme.primary, CircleShape),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = VoiceIcons.Mic,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
                     }
                 }
                 when (voiceState) {
                     VoiceInputState.LISTENING -> Text(
-                        text = tr(
-                            "Слушаю… Отпустите кнопку, когда закончите.",
-                            "Listening… Release the button when you are done.",
-                        ),
+                        text = tr("Слушаю…", "Listening…"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     VoiceInputState.PREPARING -> Text(
-                        text = tr(
-                            "Готовлю офлайн-распознавание…",
-                            "Preparing offline recognition…",
-                        ),
+                        text = tr("Готовлю распознавание…", "Preparing recognition…"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     VoiceInputState.RECOGNIZING -> Text(
-                        text = tr("Распознаю сказанное…", "Recognizing what you said…"),
+                        text = tr("Распознаю…", "Recognizing…"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -377,14 +388,6 @@ fun CardSessionScreen(
                             text = tr(
                                 "Голосовой ответ недоступен на этом устройстве.",
                                 "Voice answers are not available on this device.",
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        else -> Text(
-                            text = tr(
-                                "Удерживайте 🎤 и произнесите слово — текст появится в поле выше.",
-                                "Hold 🎤 and say the word — the text appears in the field above.",
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
